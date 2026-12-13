@@ -390,6 +390,16 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     <ol class="tl">
       <li>
         <div class="when">14 December 2026</div>
+        <h3>Keyboard, mouse and touchpad input in Rust</h3>
+        <ul>
+          <li>The part of the desktop that reads the keyboard, mouse, tablet, touchpad and touchscreen has been rewritten in Rust. Plugging and unplugging devices, tap-to-click, two-finger scrolling and pointer acceleration all work as before.</li>
+          <li>To prove it behaves the same, both versions were run against a simulated set of input devices: 150,000 rounds of random key presses, mouse movement, touches and device hot-plugging produced exactly the same events and pointer positions.</li>
+          <li>Ships with the next release.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/fc2f3db">commit fc2f3db</a>
+      </li>
+      <li>
+        <div class="when">14 December 2026</div>
         <h3>Desktop drawing in Rust</h3>
         <ul>
           <li>The code that draws everything on the desktop (rounded windows, shadows, circles, lines, gradients and scaled window thumbnails) has been rewritten in Rust.</li>
