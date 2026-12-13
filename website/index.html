@@ -389,6 +389,16 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     </div>
     <ol class="tl">
       <li>
+        <div class="when">13 December 2026</div>
+        <h3>Signature checks in Rust</h3>
+        <ul>
+          <li><code>spk-verify</code>, which checks the signature on the package list and on system updates before Senja trusts them, is now written in Rust. It uses the small, widely used ed25519-compact library instead of TweetNaCl.</li>
+          <li>Before switching, both versions were run side by side on the real signatures, on tampered files and on 50 random keys and signatures made with OpenSSL. They accepted and rejected exactly the same ones. Package installs and <code>senja-update</code> were then tested against the live servers.</li>
+          <li>Ships with the next release. Four of the five small system tools are now in Rust. The sound tool follows together with the desktop's mixer, which shares its code.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/1fcc2b4">commit 1fcc2b4</a>
+      </li>
+      <li>
         <div class="when">11 December 2026</div>
         <h3>A ready-to-use ISO for programmers</h3>
         <ul>
