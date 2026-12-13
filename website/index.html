@@ -390,6 +390,17 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     <ol class="tl">
       <li>
         <div class="when">13 December 2026</div>
+        <h3>Smoother desktop, window animations and sharper text</h3>
+        <ul>
+          <li>Windows now open and close with a short scale-and-fade animation, and minimized windows fly into their thumbnail in the Dock and back out again.</li>
+          <li>The desktop redraws only the small areas that changed, at most once per screen refresh, and window shadows are no longer recalculated pixel by pixel. Moving the pointer while the clock ticks went from about 3.3 ms to 0.14 ms per frame, and a full redraw is about 20% faster. Screens without animation are pixel-for-pixel identical to before.</li>
+          <li>Text is now drawn by Rust code using the swash library instead of stb_truetype. Letters are hinted to the pixel grid, interface text gets proper kerning and quarter-pixel positioning, so spacing is even and small text is crisper. Terminal and code text stays on whole pixels so columns line up.</li>
+          <li>Ships with the next release.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/4bfba73">commit 4bfba73</a>
+      </li>
+      <li>
+        <div class="when">13 December 2026</div>
         <h3>Terminal core in Rust</h3>
         <ul>
           <li>The part of the Terminal that reads everything programs print (colors, cursor movement, the alternate screen used by vim and htop, scrollback, window titles) is now written in Rust. This code handles output from any program, including files and network data you <code>cat</code>, so it is the part where memory safety matters most.</li>
