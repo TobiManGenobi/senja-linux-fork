@@ -389,6 +389,17 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     </div>
     <ol class="tl">
       <li>
+        <div class="when">14 December 2026</div>
+        <h3>Desktop drawing in Rust</h3>
+        <ul>
+          <li>The code that draws everything on the desktop (rounded windows, shadows, circles, lines, gradients and scaled window thumbnails) has been rewritten in Rust.</li>
+          <li>The output is identical to the C version down to the last pixel: 800,000 random drawing operations and 16 full desktop screenshots were compared, with no differences.</li>
+          <li>It is also faster. A full redraw takes about 17% less time, an app redrawing its window about 39% less, and dragging a window about 36% less.</li>
+          <li>Ships with the next release.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/f94cbb7">commit f94cbb7</a>
+      </li>
+      <li>
         <div class="when">13 December 2026</div>
         <h3>Hardware mouse pointer</h3>
         <ul>
