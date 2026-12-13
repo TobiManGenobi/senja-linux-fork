@@ -1,0 +1,10 @@
+[package]
+name = "senja-gfx"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# primitif gambar Senja Desktop (API gfx sde.h yang sama dengan desktop/src/gfx.c),
+# ditautkan lewat senja-sde; calloc/free dari libc agar Surface tetap bisa dibebaskan oleh kode C
+[dependencies]
+libc.workspace = true
