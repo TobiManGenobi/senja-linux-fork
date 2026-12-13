@@ -390,11 +390,21 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     <ol class="tl">
       <li>
         <div class="when">13 December 2026</div>
+        <h3>The desktop starts moving to Rust</h3>
+        <ul>
+          <li>The first part of Senja Desktop now runs Rust code: the sound mixer behind the volume keys and the volume icon. It is a Rust library with exactly the same interface as the old C file, so the rest of the desktop did not change. The other parts follow one at a time in the same way.</li>
+          <li><code>senja-audio</code>, the command for volume, mute and the test sound, is now Rust too, and shares the mixer code with the desktop. All five small system tools are now in Rust.</li>
+          <li>The layout of every kernel sound structure is checked by tests against the kernel's own headers. On an emulated sound card, the same sequence of volume, mute and test-sound commands, and the desktop's volume keys, gave exactly the same results as the C version.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/3f8cc4c">commit 3f8cc4c</a>
+      </li>
+      <li>
+        <div class="when">13 December 2026</div>
         <h3>Signature checks in Rust</h3>
         <ul>
           <li><code>spk-verify</code>, which checks the signature on the package list and on system updates before Senja trusts them, is now written in Rust. It uses the small, widely used ed25519-compact library instead of TweetNaCl.</li>
           <li>Before switching, both versions were run side by side on the real signatures, on tampered files and on 50 random keys and signatures made with OpenSSL. They accepted and rejected exactly the same ones. Package installs and <code>senja-update</code> were then tested against the live servers.</li>
-          <li>Ships with the next release. Four of the five small system tools are now in Rust. The sound tool follows together with the desktop's mixer, which shares its code.</li>
+          <li>Ships with the next release.</li>
         </ul>
         <a class="src" href="https://github.com/ahyo/senja-linux/commit/1fcc2b4">commit 1fcc2b4</a>
       </li>
