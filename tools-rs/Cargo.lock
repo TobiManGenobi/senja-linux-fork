@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -27,4 +33,11 @@ name = "senja-mkgpt"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "spk-verify"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
 ]

@@ -134,4 +134,4 @@ RUST_STD_MUSL_SHA256=077a34ee391534782ff4b33e7d47f9517f694b92ae7c60e2a8526cce043
 DEV_PKGS="git curl nodejs python vim nano tmux htop llama-cpp wordcraft gridcraft wordcraft-cli flatpak xwayland"
 
 # alat sistem yang sudah ditulis ulang dalam Rust (tools-rs/) dan menggantikan versi C-nya
-TOOLS_RS="senja-mkgpt senja-kexec senja-efiboot"
+TOOLS_RS="senja-mkgpt senja-kexec senja-efiboot spk-verify"

@@ -1,0 +1,9 @@
+[package]
+name = "spk-verify"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+# ed25519 (RFC 8032) tanpa dependensi lain; fitur acak/pem tidak dipakai (hanya verifikasi)
+ed25519-compact = { version = "2", default-features = false }
