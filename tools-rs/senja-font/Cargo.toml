@@ -1,0 +1,9 @@
+[package]
+name = "senja-font"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# teks Senja Desktop: swash (hinting, kerning, posisi subpiksel), API font sde.h yang sama
+[dependencies]
+swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }

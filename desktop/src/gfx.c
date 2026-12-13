@@ -207,24 +207,54 @@ void draw_line(Surface *s, float x0, float y0, float x1, float y1, float wd, u32
 }
 
 /* bayangan lembut untuk objek di (x,y,w,h); bayangan digeser oy ke bawah.
- * Piksel yang tertutup objek itu sendiri dilewati agar cepat. */
+ * Nilai alfa hanya bergantung pada jarak bulat piksel ke tepi terdekat (ix, iy), jadi
+ * dihitung sekali per (r, spread, alpha) ke tabel; menggambar tinggal mencari di tabel.
+ * Piksel yang tertutup objek itu sendiri dilewati. */
+typedef struct { int r, spread, alpha, lo, n; u8 *a; } ShadowTab;
+
+static const ShadowTab *shadow_tab(int r, int spread, int alpha)
+{
+    static ShadowTab tabs[8];
+    static int next;
+    for (int i = 0; i < 8; i++)
+        if (tabs[i].a && tabs[i].r == r && tabs[i].spread == spread && tabs[i].alpha == alpha) return &tabs[i];
+    ShadowTab *t = &tabs[next];
+    next = (next + 1) % 8;
+    free(t->a);
+    /* ix <= lo: q <= 0 (di dalam), nilainya sama dengan di lo; ix >= lo + n - 1: di luar spread */
+    t->r = r; t->spread = spread; t->alpha = alpha;
+    t->lo = (int)floorf(.5f - r);
+    t->n = spread + 2 * r + 3;
+    t->a = malloc((size_t)t->n * t->n);
+    if (!t->a) return NULL;
+    for (int j = 0; j < t->n; j++)
+        for (int i = 0; i < t->n; i++) {
+            float qx = (t->lo + i) - .5f + r, qy = (t->lo + j) - .5f + r;
+            float ox = MAX(qx, 0.f), oyy = MAX(qy, 0.f);
+            float sd = sqrtf(ox * ox + oyy * oyy) + MIN(MAX(qx, qy), 0.f) - r;
+            float tt = sd <= 0 ? 1.f : 1.f - sd / spread;
+            t->a[j * t->n + i] = tt <= 0 ? 0 : (u8)(int)(alpha * tt * tt);
+        }
+    return t;
+}
+
 void draw_shadow_off(Surface *s, int x, int y, int w, int h, int r, int spread, int alpha, int oy)
 {
     int sy = y + oy;
     Rect b = bounds(s, x - spread, sy - spread, w + 2 * spread, h + 2 * spread);
-    if (rect_empty(b)) return;
-    float hx = w / 2.f, hy = h / 2.f, cx = x + hx, cy = sy + hy;
+    if (rect_empty(b) || spread <= 0 || alpha <= 0) return;
+    const ShadowTab *t = shadow_tab(r, spread, MIN(alpha, 255));
+    if (!t) return;
+    float cx = x + w / 2.f, cy = sy + h / 2.f;
     for (int yy = b.y; yy < b.y + b.h; yy++) {
         u32 *row = &s->px[yy * s->stride];
         int covered_row = yy >= y + r && yy < y + h - r;
+        int iy = yy + .5f < cy ? sy - yy : yy - (sy + h - 1);
+        const u8 *trow = &t->a[CLAMP(iy - t->lo, 0, t->n - 1) * t->n];
         for (int xx = b.x; xx < b.x + b.w; xx++) {
             if (covered_row && xx >= x + 1 && xx < x + w - 1) { xx = x + w - 2; continue; }
-            float qx = fabsf(xx + .5f - cx) - (hx - r), qy = fabsf(yy + .5f - cy) - (hy - r);
-            float ox = MAX(qx, 0.f), oyy = MAX(qy, 0.f);
-            float sd = sqrtf(ox * ox + oyy * oyy) + MIN(MAX(qx, qy), 0.f) - r;
-            float t = sd <= 0 ? 1.f : 1.f - sd / spread;
-            if (t <= 0) continue;
-            int a = (int)(alpha * t * t);
+            int ix = xx + .5f < cx ? x - xx : xx - (x + w - 1);
+            int a = trow[CLAMP(ix - t->lo, 0, t->n - 1)];
             if (a > 0) row[xx] = blend(row[xx], 0, a);
         }
     }
@@ -289,6 +319,43 @@ void blit_scaled(Surface *dst, int dx, int dy, int dw, int dh, const Surface *sr
             u32 c = RGB(rr / 4, gg / 4, bb / 4);
             u32 *d = &dst->px[y * dst->stride + x];
             *d = blend(*d, c, alpha);
+        }
+    }
+}
+
+/* src diskalakan ke (dx,dy,dw,dh) dengan sampel bilinear, sudut membulat r dan alfa 0..255
+ * (untuk animasi jendela). Titik tetap 8 bit agar cukup cepat untuk tiap frame. */
+void blit_scaled_rr(Surface *dst, int dx, int dy, int dw, int dh, const Surface *src, int r, int alpha)
+{
+    Rect b = bounds(dst, dx, dy, dw, dh);
+    if (rect_empty(b) || dw <= 0 || dh <= 0 || alpha <= 0 || src->w <= 0 || src->h <= 0) return;
+    r = MIN(r, MIN(dw, dh) / 2);
+    int stx = (int)((float)src->w * 256 / dw), sty = (int)((float)src->h * 256 / dh);
+    for (int y = b.y; y < b.y + b.h; y++) {
+        int fy = (y - dy) * sty + sty / 2 - 128;
+        fy = CLAMP(fy, 0, (src->h - 1) * 256);
+        int y0 = fy >> 8, y1 = MIN(y0 + 1, src->h - 1), wy = fy & 255;
+        const u32 *r0 = &src->px[y0 * src->stride], *r1 = &src->px[y1 * src->stride];
+        u32 *out = &dst->px[y * dst->stride];
+        int corner = y < dy + r || y >= dy + dh - r;
+        for (int x = b.x; x < b.x + b.w; x++) {
+            int a = alpha;
+            if (corner && (x < dx + r || x >= dx + dw - r)) {
+                float cov = corner_cov(x + .5f, y + .5f, dx, dy, dw, dh, r);
+                if (cov <= 0) continue;
+                a = (int)(a * cov + .5f);
+            }
+            int fx = (x - dx) * stx + stx / 2 - 128;
+            fx = CLAMP(fx, 0, (src->w - 1) * 256);
+            int x0 = fx >> 8, x1 = MIN(x0 + 1, src->w - 1), wx = fx & 255;
+            u32 p00 = r0[x0], p01 = r0[x1], p10 = r1[x0], p11 = r1[x1];
+            u32 c = 0;
+            for (int sh = 0; sh < 24; sh += 8) {
+                int t = (((p00 >> sh) & 255) * (256 - wx) + ((p01 >> sh) & 255) * wx) >> 8;
+                int u = (((p10 >> sh) & 255) * (256 - wx) + ((p11 >> sh) & 255) * wx) >> 8;
+                c |= (u32)((t * (256 - wy) + u * wy) >> 8) << sh;
+            }
+            out[x] = blend(out[x], c, a);
         }
     }
 }

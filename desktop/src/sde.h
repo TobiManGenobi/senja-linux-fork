@@ -58,6 +58,7 @@ void draw_shadow_off(Surface *s, int x, int y, int w, int h, int r, int spread, 
 void blit(Surface *dst, int dx, int dy, const Surface *src, int sx, int sy, int w, int h);
 void blit_rounded(Surface *dst, int dx, int dy, const Surface *src, int r_top, int r_bot);
 void blit_scaled(Surface *dst, int dx, int dy, int dw, int dh, const Surface *src, int alpha);
+void blit_scaled_rr(Surface *dst, int dx, int dy, int dw, int dh, const Surface *src, int r, int alpha);
 
 /* ----------------------------------------------------------------- font */
 enum { FONT_UI, FONT_UI_BOLD, FONT_MONO, FONT_MONO_BOLD, FONT_COUNT };
@@ -107,6 +108,9 @@ void fb_present(const Surface *s, Rect r);
 void fb_close(void);
 int  fb_pollfd(void);           /* fd DRM yang perlu di-poll (event vsync), -1 bila tidak */
 void fb_readable(void);
+void fb_frame_end(void);        /* semua fb_present() satu frame sudah dikirim */
+int  fb_busy(void);             /* frame lalu masih menunggu vsync */
+int  fb_frame_ms(void);         /* jeda minimum antar-frame tanpa vsync (ms), 0 = ikut vsync */
 extern int  fb_allow_drm, fb_mm_w;
 extern char fb_info[128];
 
@@ -170,6 +174,7 @@ struct Window {
     int ext[4];            /* gambar klien di luar bingkai: kiri, atas, kanan, bawah (bayangan) */
     char appname[48];      /* nama di menu bar (kosong = app->name) */
     struct Window *owner;  /* popup: jendela pemiliknya (tetap tampak aktif) */
+    int anim_open;         /* animasi membuka dimulai saat isinya pertama kali digambar */
 };
 #define WTB(w) ((w)->bare ? 0 : TB_H)
 

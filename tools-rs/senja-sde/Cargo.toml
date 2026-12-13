@@ -11,5 +11,6 @@ version.workspace = true
 crate-type = ["staticlib"]
 
 [dependencies]
+senja-font = { path = "../senja-font", optional = true }
 senja-mixer = { path = "../senja-mixer", optional = true }
 senja-termcore = { path = "../senja-termcore", optional = true }

@@ -104,8 +104,9 @@ stage_busybox() {
 
 # --------------------------------------------------------------------------
 stage_fonts() {
-    have fonts && return
+    have fonts-kern && return
     log "Font: Inter (UI) + JetBrains Mono (kode), di-subset agar kecil"
+    # kerning (GPOS 'kern') dipertahankan untuk senja-font; hinting dibuat sendiri (autohinter)
     local f=$W/fonts; rm -rf "$f"; mkdir -p "$f"
     local uni="U+0020-007E,U+00A0-024F,U+0300-036F,U+2000-206F,U+20A0-20CF,U+2100-214F,U+2190-21FF,U+2200-22FF,U+2300-23FF,U+2460-24FF,U+2500-259F,U+25A0-25FF,U+2600-26FF,U+2700-27BF,U+E0A0-E0B3,U+FFFD"
     python3 -m fontTools.varLib.instancer -q "$DL/ui-font.ttf" wght=400 opsz=14 -o "$f/ui-r.ttf"
@@ -113,7 +114,7 @@ stage_fonts() {
     python3 -m fontTools.varLib.instancer -q "$DL/mono-font.ttf" wght=400 -o "$f/mono-r.ttf"
     python3 -m fontTools.varLib.instancer -q "$DL/mono-font.ttf" wght=700 -o "$f/mono-b.ttf"
     for n in ui-r ui-b mono-r mono-b; do
-        python3 -m fontTools.subset "$f/$n.ttf" --unicodes="$uni" --layout-features='' --no-hinting \
+        python3 -m fontTools.subset "$f/$n.ttf" --unicodes="$uni" --layout-features='kern' --no-hinting \
             --desubroutinize --output-file="$f/$n.sub.ttf"
     done
     mv "$f/ui-r.sub.ttf"   "$f/Inter-Regular.ttf"
@@ -122,7 +123,7 @@ stage_fonts() {
     mv "$f/mono-b.sub.ttf" "$f/JetBrainsMono-Bold.ttf"
     rm -f "$f"/ui-?.ttf "$f"/mono-?.ttf
     ls -la "$f"
-    mark fonts
+    mark fonts-kern
 }
 
 # --------------------------------------------------------------------------

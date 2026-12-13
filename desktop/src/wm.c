@@ -25,7 +25,14 @@ static Surface scene, wall;
 #define MAXWIN 64
 static Window *wins[MAXWIN];
 static int nwin, next_id = 1;
-static Rect dirty;
+/* daerah layar yang harus digambar ulang: daftar kotak kecil (bukan satu kotak pembungkus),
+ * agar mis. kursor di bawah dan jam di atas tidak memaksa seluruh layar digambar ulang */
+#define DMG_MAX 8
+static Rect dmg[DMG_MAX];
+static int ndmg;
+
+enum { AN_OPEN, AN_CLOSE, AN_MIN, AN_RESTORE };
+static void anim_win(Window *w, int kind);
 static volatile int running = 1;
 static int cur_x, cur_y, cur_shape, headless;
 static Window *hover_win;   /* jendela terakhir yang menerima gerak pointer (untuk event "leave") */
@@ -37,8 +44,37 @@ enum {
 };
 
 /* ------------------------------------------------------------ util */
-void wm_damage(Rect r) { dirty = rect_union(dirty, rect_isect(r, (Rect){ 0, 0, SCR_W, SCR_H })); }
-void wm_damage_all(void) { dirty = (Rect){ 0, 0, SCR_W, SCR_H }; }
+static long rect_area(Rect r) { return rect_empty(r) ? 0 : (long)r.w * r.h; }
+
+void wm_damage(Rect r)
+{
+    r = rect_isect(r, (Rect){ 0, 0, SCR_W, SCR_H });
+    if (rect_empty(r)) return;
+    /* gabung dengan kotak yang tumpang tindih / berdekatan bila hampir tidak menambah luas */
+    for (int i = 0; i < ndmg; i++) {
+        Rect u = rect_union(dmg[i], r);
+        if (rect_area(u) <= rect_area(dmg[i]) + rect_area(r) + 64 * 64) {
+            r = u;
+            dmg[i] = dmg[--ndmg];
+            i = -1;                         /* kotak membesar: periksa ulang semua */
+        }
+    }
+    if (ndmg == DMG_MAX) {                  /* penuh: gabung ke kotak dengan pertambahan luas terkecil */
+        int best = 0;
+        long bc = -1;
+        for (int i = 0; i < ndmg; i++) {
+            long c = rect_area(rect_union(dmg[i], r)) - rect_area(dmg[i]);
+            if (bc < 0 || c < bc) { bc = c; best = i; }
+        }
+        r = rect_union(dmg[best], r);
+        dmg[best] = dmg[--ndmg];
+        wm_damage(r);
+        return;
+    }
+    dmg[ndmg++] = r;
+}
+
+void wm_damage_all(void) { ndmg = 1; dmg[0] = (Rect){ 0, 0, SCR_W, SCR_H }; }
 
 static Rect frame_rect(Window *w) { return (Rect){ w->x, w->y, w->w, w->h }; }
 static Rect shadow_rect(Window *w)
@@ -213,6 +249,7 @@ Window *wm_open(const AppClass *app, int cw, int ch)
     snprintf(w->title, sizeof w->title, "%s", app->name);
     surf_alloc(&w->surf, w->w, w->h - TB_H);
     w->dirty = 1;
+    w->anim_open = 1;
     wins[nwin++] = w;
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
@@ -269,7 +306,10 @@ void wm_focus(Window *w)
     for (int i = 0; i < nwin; i++) if (wins[i] == w) idx = i;
     if (idx < 0) return;
     Window *prev = wm_focused();
-    w->minimized = 0;
+    if (w->minimized) {
+        anim_win(w, AN_RESTORE);            /* dari ikon dock, selagi masih tercatat terminimalkan */
+        w->minimized = 0;
+    }
     memmove(&wins[idx], &wins[idx + 1], (nwin - idx - 1) * sizeof *wins);
     wins[nwin - 1] = w;
     if (prev && prev != w) wm_damage(shadow_rect(prev));
@@ -279,10 +319,12 @@ void wm_focus(Window *w)
 }
 
 void wm_minimize(Window *w);
+
 void wm_close(Window *w, int force)
 {
     if (w->closing) return;
     if (!force && w->app->close && !w->app->close(w)) return;
+    if (!w->minimized) anim_win(w, AN_CLOSE);
     w->closing = 1;
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
@@ -307,7 +349,9 @@ static void reap(void)
 
 void wm_minimize(Window *w)
 {
+    if (w->minimized || w->closing) return;
     w->minimized = 1;
+    anim_win(w, AN_MIN);
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
     wm_damage((Rect){ 0, SCR_H - dock_panel_h() * 2, SCR_W, dock_panel_h() * 2 });
@@ -494,6 +538,20 @@ static void draw_dock(void)
         stroke_rrect(&scene, tx, ty, tw, th, SC(6), T.border);
         text_draw_center(&scene, FONT_UI, SC(13), (Rect){ tx, ty, tw, th }, name, T.text);
     }
+}
+
+/* kotak ikon jendela w di dock (jendela terminimalkan), kosong bila tidak ada */
+static Rect dock_slot_of(Window *w)
+{
+    dock_layout();
+    for (int i = 0; i < nslots; i++)
+        if (slots[i].def.kind == DK_MIN && slots[i].def.win == w) {
+            DockSlot *s = &slots[i];
+            int sz = s->size, tw = sz, th = sz * 3 / 4;
+            if (w->w * th > w->h * tw) th = tw * w->h / w->w; else tw = th * w->w / w->h;
+            return (Rect){ s->x + (sz - tw) / 2, s->y + (sz - th) / 2, tw, th };
+        }
+    return (Rect){ 0 };
 }
 
 static int dock_hit(int x, int y)
@@ -1655,13 +1713,18 @@ static void draw_cursor(void)
 /* ------------------------------------------------------------ gambar jendela */
 static int light_hover_win = -1;
 
-static void draw_window(Window *w, int active)
+static void win_shadow(int x, int y, int w, int h, int r, int active, int alpha)
+{
+    draw_shadow_off(&scene, x, y, w, h, r, active ? SC(30) : SC(20), (active ? 85 : 50) * alpha / 255, SC(8));
+    draw_shadow(&scene, x, y, w, h, r, SC(3), 40 * alpha / 255);
+}
+
+static void draw_window_ex(Window *w, int active, int shadow)
 {
     Rect fr = frame_rect(w);
     if (rect_empty(rect_isect(shadow_rect(w), gfx_get_clip()))) return;
     if (w->bare && w->app->paint) { w->app->paint(w, &scene); return; }   /* dekorasi milik klien */
-    draw_shadow_off(&scene, w->x, w->y, w->w, w->h, WIN_R, active ? SC(30) : SC(20), active ? 85 : 50, SC(8));
-    draw_shadow(&scene, w->x, w->y, w->w, w->h, WIN_R, SC(3), 40);
+    if (shadow) win_shadow(w->x, w->y, w->w, w->h, WIN_R, active, 255);
     u32 tb = w->tb_color ? w->tb_color : (active ? T.tb : T.tb_inactive);
     fill_rrect(&scene, fr.x, fr.y, fr.w, fr.h, WIN_R, tb);
     blit_rounded(&scene, w->x, w->y + TB_H, &w->surf, 0, WIN_R);
@@ -1693,6 +1756,156 @@ static void draw_window(Window *w, int active)
     if (maxw > SC(30)) text_draw_fit(&scene, FONT_UI_BOLD, SC(13), MAX(tx, w->x + SC(80)), w->y, TB_H, maxw, w->title, tc);
 }
 
+static void draw_window(Window *w, int active) { draw_window_ex(w, active, 1); }
+
+/* ------------------------------------------------------------ animasi jendela
+ * Buka/tutup: membesar/mengecil sedikit sambil memudar. Minimalkan/pulihkan: terbang
+ * ke/dari ikonnya di dock. Yang dianimasikan adalah gambar jendela (bingkai + isi) yang
+ * diambil sekali; jendela aslinya disembunyikan sampai animasi selesai (buka/pulihkan)
+ * atau sudah ditutup (tutup), jadi aplikasi tidak menunggu. SDE_NOANIM=1 mematikannya. */
+typedef struct {
+    int kind;
+    Window *win;            /* buka/pulihkan: jendela yang disembunyikan selama animasi */
+    int win_id;
+    Surface img;
+    Rect from, to;          /* bingkai awal dan akhir */
+    long t0;
+    int dur, active;
+    Rect last;              /* daerah yang digambar frame lalu (termasuk bayangan) */
+} Anim;
+#define ANIM_MAX 8
+static Anim anims[ANIM_MAX];
+static int nanim, anim_off = -1;
+
+static int anim_hides(const Window *w)
+{
+    for (int i = 0; i < nanim; i++)
+        if (anims[i].win == w && anims[i].win_id == w->id && (anims[i].kind == AN_OPEN || anims[i].kind == AN_RESTORE)) return 1;
+    return 0;
+}
+
+/* gambar jendela utuh (tanpa bayangan) ke surface sebesar bingkainya */
+static int win_snapshot(Window *w, Surface *img)
+{
+    if (surf_alloc(img, w->w, w->h)) return -1;
+    if (w->dirty && w->app->draw) { gfx_noclip(&w->surf); w->app->draw(w); w->dirty = 0; }
+    Surface save = scene;
+    int sx = w->x, sy = w->y;
+    scene = *img;
+    w->x = 0; w->y = 0;
+    gfx_noclip(&scene);
+    fill_rect(&scene, 0, 0, img->w, img->h, T.dark ? HEX(0x2C2C2E) : HEX(0xECECEC));
+    draw_window_ex(w, 1, 0);
+    *img = scene;
+    scene = save;
+    w->x = sx; w->y = sy;
+    return 0;
+}
+
+static Rect dock_slot_of(Window *w);
+
+static void anim_win(Window *w, int kind)
+{
+    if (anim_off < 0) anim_off = getenv("SDE_NOANIM") != NULL;
+    if (anim_off || headless || w->bare || w->popup || w->w <= 0 || w->h <= 0) return;
+    if (w->anim_open) return;           /* belum pernah digambar (mis. gagal dibuka): datanya belum lengkap */
+    for (int i = 0; i < nanim; i++)                 /* animasi lama jendela ini digantikan */
+        if (anims[i].win == w && anims[i].win_id == w->id) { wm_damage(anims[i].last); surf_free(&anims[i].img); anims[i--] = anims[--nanim]; }
+    if (nanim == ANIM_MAX) return;
+    Anim *a = &anims[nanim];
+    memset(a, 0, sizeof *a);
+    if (win_snapshot(w, &a->img)) return;
+    a->kind = kind;
+    a->win = w;
+    a->win_id = w->id;
+    a->t0 = now_ms();
+    a->active = 1;
+    Rect fr = frame_rect(w);
+    a->from = a->to = fr;
+    switch (kind) {
+    case AN_OPEN:  a->dur = 220; break;
+    case AN_CLOSE: a->dur = 170; break;
+    case AN_MIN:   a->dur = 340; a->to = dock_slot_of(w); break;      /* sudah tercatat terminimalkan */
+    case AN_RESTORE: a->dur = 320; a->from = dock_slot_of(w); break; /* masih tercatat terminimalkan */
+    }
+    if (rect_empty(a->from) || rect_empty(a->to)) { surf_free(&a->img); return; }
+    nanim++;
+}
+
+static float ease_out(float t) { t = 1 - t; return 1 - t * t * t; }
+static float ease_in(float t) { return t * t; }
+static float ease_io(float t) { return t < .5f ? 4 * t * t * t : 1 - (2 - 2 * t) * (2 - 2 * t) * (2 - 2 * t) / 2; }
+
+static Rect rect_lerp(Rect a, Rect b, float e)
+{
+    return (Rect){ (int)lroundf(a.x + (b.x - a.x) * e), (int)lroundf(a.y + (b.y - a.y) * e),
+                   (int)lroundf(a.w + (b.w - a.w) * e), (int)lroundf(a.h + (b.h - a.h) * e) };
+}
+
+static Rect rect_scale_c(Rect r, float k)
+{
+    int w = (int)lroundf(r.w * k), h = (int)lroundf(r.h * k);
+    return (Rect){ r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h };
+}
+
+/* posisi dan alfa saat ini */
+static Rect anim_frame(const Anim *a, long now, int *alpha)
+{
+    float t = CLAMP((now - a->t0) / (float)a->dur, 0.f, 1.f);
+    switch (a->kind) {
+    case AN_OPEN:    { float e = ease_out(t); *alpha = (int)(255 * MIN(1.f, t * 1.6f)); return rect_scale_c(a->to, .92f + .08f * e); }
+    case AN_CLOSE:   { float e = ease_in(t); *alpha = (int)(255 * (1 - e)); return rect_scale_c(a->from, 1 - .07f * e); }
+    case AN_MIN:     { float e = ease_io(t); *alpha = (int)(255 * (1 - .5f * e)); return rect_lerp(a->from, a->to, e); }
+    default:         { float e = ease_io(t); *alpha = (int)(255 * (.5f + .5f * e)); return rect_lerp(a->from, a->to, e); }
+    }
+}
+
+static Rect anim_area(Rect r) { return (Rect){ r.x - SC(32), r.y - SC(24), r.w + SC(64), r.h + SC(64) }; }
+
+/* sebelum tiap frame: rusakkan daerah lama dan baru, selesaikan yang sudah habis waktunya */
+static void anim_tick(void)
+{
+    long now = now_ms();
+    for (int i = 0; i < nanim; i++) {
+        Anim *a = &anims[i];
+        wm_damage(a->last);
+        if (now - a->t0 >= a->dur) {
+            if (a->kind == AN_OPEN || a->kind == AN_RESTORE)
+                for (int k = 0; k < nwin; k++) if (wins[k] == a->win && wins[k]->id == a->win_id) wm_damage(shadow_rect(wins[k]));
+            surf_free(&a->img);
+            anims[i--] = anims[--nanim];
+            continue;
+        }
+        int al;
+        a->last = anim_area(anim_frame(a, now, &al));
+        wm_damage(a->last);
+    }
+}
+
+static void draw_anims(void)
+{
+    long now = now_ms();
+    for (int i = 0; i < nanim; i++) {
+        Anim *a = &anims[i];
+        int al;
+        Rect r = anim_frame(a, now, &al);
+        if (rect_empty(rect_isect(anim_area(r), gfx_get_clip())) || r.w < 2 || r.h < 2) continue;
+        int rad = (int)lroundf(WIN_R * (float)r.w / MAX(a->img.w, 1));
+        win_shadow(r.x, r.y, r.w, r.h, rad, a->active, al);
+        blit_scaled_rr(&scene, r.x, r.y, r.w, r.h, &a->img, rad, al);
+    }
+}
+
+static void compose(Rect d);
+
+/* ada yang perlu digambar? (kerusakan layar atau isi jendela kotor) */
+static int frame_pending(void)
+{
+    if (ndmg || nanim) return 1;
+    for (int i = 0; i < nwin; i++) if (wins[i]->dirty && !wins[i]->closing) return 1;
+    return 0;
+}
+
 static void render(void)
 {
     /* isi jendela yang kotor digambar ulang oleh aplikasinya */
@@ -1704,18 +1917,31 @@ static void render(void)
             w->dirty = 0;
             if (!w->minimized) wm_damage(frame_rect(w));
         }
+        if (w->anim_open && !w->closing && !w->dirty) { w->anim_open = 0; if (!w->minimized) anim_win(w, AN_OPEN); }
     }
-    Rect d = rect_isect(dirty, (Rect){ 0, 0, SCR_W, SCR_H });
-    dirty = (Rect){ 0 };
-    if (rect_empty(d)) return;
+    anim_tick();
+    Rect list[DMG_MAX];
+    int nl = ndmg;
+    memcpy(list, dmg, sizeof(Rect) * nl);
+    ndmg = 0;
+    for (int k = 0; k < nl; k++) compose(list[k]);
+    if (nl && !headless) fb_frame_end();
+    if (nl) wl_frame_done();
+}
+
+/* gambar ulang satu kotak layar: wallpaper, jendela, dock, menu, kursor */
+static void compose(Rect d)
+{
     gfx_clip(d);
     blit(&scene, d.x, d.y, &wall, d.x, d.y, d.w, d.h);
     Window *f = wm_focused(), *fo = f;
     while (fo && fo->owner) fo = fo->owner;
     for (int i = 0; i < nwin; i++)
-        if (!wins[i]->minimized && !wins[i]->closing && !wins[i]->popup) draw_window(wins[i], wins[i] == f || wins[i] == fo);
+        if (!wins[i]->minimized && !wins[i]->closing && !wins[i]->popup && !anim_hides(wins[i]))
+            draw_window(wins[i], wins[i] == f || wins[i] == fo);
     draw_launchpad();                   /* di bawah dock: dock tetap terlihat dan bisa diklik */
     draw_dock();
+    draw_anims();                       /* di atas dock: jendela terbang ke/dari ikonnya */
     draw_menubar();
     for (int i = 0; i < nwin; i++)
         if (!wins[i]->minimized && !wins[i]->closing && wins[i]->popup) draw_window(wins[i], 1);
@@ -1725,7 +1951,6 @@ static void render(void)
     draw_osd();
     draw_cursor();
     if (!headless) fb_present(&scene, d);
-    wl_frame_done();
 }
 
 /* ------------------------------------------------------------ aksi */
@@ -2186,6 +2411,34 @@ static void on_signal(int sig)
     raise(sig);
 }
 
+/* SDE_BENCH=N (bersama SDE_SNAPSHOT): ukur biaya satu frame untuk beberapa kasus umum */
+static double bench_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+}
+
+static void bench(int n)
+{
+    n = MAX(n, 1);
+    Window *f = wm_focused();
+    double t;
+#define CASE(name, body) do { t = bench_us(); for (int k = 0; k < n; k++) { body; render(); } \
+        fprintf(stderr, "bench %-26s %8.2f ms/frame\n", name, (bench_us() - t) / 1e3 / n); } while (0)
+    CASE("full (app+composite)", for (int i = 0; i < nwin; i++) wins[i]->dirty = 1; wm_damage_all());
+    CASE("composite full", wm_damage_all());
+    CASE("app redraw (focused)", if (f) wm_window_dirty(f));
+    CASE("cursor move", wm_damage(cursor_rect()); cur_x = 200 + (k * 7) % 800; wm_damage(cursor_rect()));
+    CASE("cursor + clock", wm_damage(cursor_rect()); cur_x = 200 + (k * 7) % 400; cur_y = SCR_H - SC(120); wm_damage(cursor_rect());
+         wm_damage((Rect){ SCR_W / 2, 0, SCR_W / 2, MB_H }));
+    if (f) CASE("window drag", wm_damage(shadow_rect(f)); f->x += (k & 32) ? -3 : 3; f->y = MAX(f->y + ((k & 16) ? -2 : 2), MB_H);
+                wm_damage(shadow_rect(f)));
+    CASE("text 100 lines", gfx_noclip(&scene); for (int i = 0; i < 100; i++)
+         text_draw(&scene, i & 1 ? FONT_UI : FONT_MONO, SC(13), 10, 20 + (i % 40) * 18, "The quick brown fox jumps over the lazy dog 0123456789", HEX(0xFFFFFF)));
+#undef CASE
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--reset-tty")) {
@@ -2270,6 +2523,7 @@ int main(int argc, char **argv)
         if (getenv("SDE_WALL")) wm_set_wallpaper(atoi(getenv("SDE_WALL")));
         render();
         render();
+        if (getenv("SDE_BENCH")) bench(atoi(getenv("SDE_BENCH")));
         FILE *f = fopen(snap, "wb");
         if (!f) return 1;
         fprintf(f, "P6\n%d %d\n255\n", SCR_W, SCR_H);
@@ -2285,6 +2539,7 @@ int main(int argc, char **argv)
 
     time_t last_sec = 0;
     int last_min = -1;
+    long last_frame = 0;
     while (running) {
         reap();
         struct pollfd pfd[96];
@@ -2304,6 +2559,11 @@ int main(int argc, char **argv)
         if (dfd >= 0) { dslot = n; pfd[n] = (struct pollfd){ dfd, POLLIN, 0 }; pw[n++] = NULL; }
         int timeout = 1000 - (int)(now_ms() % 1000) + 5;
         if (OSD.until) timeout = MIN(timeout, MAX(10, (int)(OSD.until - now_ms())));
+        if (frame_pending()) {
+            /* frame tertunda: dengan vsync tunggu event flip (fd DRM), tanpa vsync tunggu jedanya */
+            if (fb_busy()) timeout = MIN(timeout, 20);
+            else timeout = MIN(timeout, MAX(0, fb_frame_ms() - (int)(now_ms() - last_frame)));
+        }
         if (poll(pfd, n, timeout) < 0 && errno != EINTR) break;
 
         if (dslot >= 0 && (pfd[dslot].revents & POLLIN)) fb_readable();   /* vsync: kirim frame berikutnya */
@@ -2340,7 +2600,11 @@ int main(int argc, char **argv)
         }
         if (OSD.until && now_ms() >= OSD.until) { OSD.until = 0; wm_damage(rect_inflate(osd_box(), SC(40))); }
         wl_tick();
-        render();
+        /* paling banyak satu frame per refresh layar: kejadian input di antaranya digabung */
+        if (frame_pending() && !fb_busy() && now_ms() - last_frame >= fb_frame_ms()) {
+            render();
+            last_frame = now_ms();
+        }
     }
     wl_quit();
     for (int i = 0; i < nwin; i++) if (wins[i]->app->destroy) wins[i]->app->destroy(wins[i]);

@@ -64,7 +64,11 @@ static u32 crtc_id, conn_id;
 static struct drm_mode_modeinfo dmode;
 static int flipping, flip_pending;
 static long flip_t;
-static Rect acc, prev;                  /* belum tampil / kerusakan frame lalu */
+/* kotak yang berubah: belum tampil (acc) / frame lalu (prev). Buffer belakang tertinggal
+ * dua frame, jadi saat flip keduanya disalin dari scene. */
+#define RL_MAX 16
+typedef struct { Rect r[RL_MAX]; int n; } RectList;
+static RectList acc, prev;
 static const Surface *last_s;
 static long n_present, n_flip;          /* statistik (dicetak saat keluar) */
 
@@ -119,12 +123,27 @@ static void drm_dirty(DBuf *b, Rect r)
     xioctl(dfd, DRM_IOCTL_MODE_DIRTYFB, &d);
 }
 
+static void rl_add(RectList *l, Rect r)
+{
+    if (rect_empty(r)) return;
+    for (int i = 0; i < l->n; i++) {
+        Rect u = rect_isect(l->r[i], r);
+        if (u.w == r.w && u.h == r.h) return;                       /* sudah tercakup */
+    }
+    if (l->n == RL_MAX) {                                           /* penuh: gabung ke yang terakhir */
+        l->r[RL_MAX - 1] = rect_union(l->r[RL_MAX - 1], r);
+        return;
+    }
+    l->r[l->n++] = r;
+}
+
 static void drm_commit(void)
 {
-    if (rect_empty(acc) || !last_s) return;
+    if (!acc.n || !last_s) return;
     int back = cur ^ 1;
     /* buffer belakang tertinggal dua frame: salin kerusakan kini + sebelumnya */
-    drm_copy(last_s, &db[back], rect_union(acc, prev));
+    for (int i = 0; i < prev.n; i++) rl_add(&acc, prev.r[i]);
+    for (int i = 0; i < acc.n; i++) drm_copy(last_s, &db[back], acc.r[i]);
     struct drm_mode_crtc_page_flip pf = { .crtc_id = crtc_id, .fb_id = db[back].fb, .flags = DRM_MODE_PAGE_FLIP_EVENT };
     if (xioctl(dfd, DRM_IOCTL_MODE_PAGE_FLIP, &pf)) {
         /* flip ditolak: lanjut dengan satu buffer */
@@ -133,7 +152,7 @@ static void drm_commit(void)
         Rect all = { 0, 0, dmode.hdisplay, dmode.vdisplay };
         drm_copy(last_s, &db[cur], all);
         drm_dirty(&db[cur], all);
-        acc = (Rect){ 0 };
+        acc.n = 0;
         return;
     }
     flip_pending = 1;
@@ -141,7 +160,7 @@ static void drm_commit(void)
     flip_t = now_ms();
     cur = back;
     prev = acc;
-    acc = (Rect){ 0 };
+    acc.n = 0;
 }
 
 void fb_readable(void)
@@ -289,7 +308,7 @@ static int drm_open(int *w, int *h)
 static void drm_close(void)
 {
     fprintf(stderr, "sde: %ld frame, %ld page flip\n", n_present, n_flip);
-    acc = (Rect){ 0 };
+    acc.n = 0;
     last_s = NULL;
     drm_wait_flip(50);
     for (int i = 0; i < 2; i++) dbuf_free(&db[i]);
@@ -393,14 +412,32 @@ void fb_present(const Surface *s, Rect r)
     last_s = s;
     n_present++;
     if (flipping) {
-        acc = rect_union(acc, r);
-        /* event flip hilang (driver bermasalah)? jangan sampai layar membeku */
-        if (flip_pending && now_ms() - flip_t > 100) flip_pending = 0;
-        if (!flip_pending) drm_commit();
+        rl_add(&acc, r);                /* dikirim sekaligus oleh fb_frame_end() */
     } else {
         drm_copy(s, &db[cur], r);
         drm_dirty(&db[cur], r);
     }
+}
+
+/* akhir satu frame: dengan vsync, flip sekarang bila layar siap (atau saat event flip tiba) */
+void fb_frame_end(void)
+{
+    if (dfd < 0 || !flipping) return;
+    /* event flip hilang (driver bermasalah)? jangan sampai layar membeku */
+    if (flip_pending && now_ms() - flip_t > 100) flip_pending = 0;
+    if (!flip_pending) drm_commit();
+}
+
+/* 1 bila frame sebelumnya belum tampil: tunda menggambar sampai vsync berikutnya */
+int fb_busy(void) { return dfd >= 0 && flipping && flip_pending && now_ms() - flip_t <= 100; }
+
+/* jeda minimum antar-frame (ms) untuk keluaran tanpa vsync: kejadian input yang rapat
+ * digabung menjadi satu frame, tidak digambar berkali-kali di antara refresh layar */
+int fb_frame_ms(void)
+{
+    if (dfd >= 0 && flipping) return 0;
+    int hz = dfd >= 0 && dmode.vrefresh ? (int)dmode.vrefresh : 60;
+    return 1000 / CLAMP(hz, 30, 240);
 }
 
 void fb_close(void)
