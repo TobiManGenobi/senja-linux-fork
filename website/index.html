@@ -390,6 +390,17 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     <ol class="tl">
       <li>
         <div class="when">13 December 2026</div>
+        <h3>Hardware mouse pointer</h3>
+        <ul>
+          <li>On graphics cards that support it, the pointer now lives on the card's own cursor layer. Moving the mouse just tells the card where to show it, so the pointer stays smooth even while the desktop is busy drawing, and moving it no longer redraws anything on screen.</li>
+          <li>The pointer looks exactly the same as before, including the text, hand and resize shapes.</li>
+          <li>Falls back to the regular drawn pointer automatically when the card has no cursor layer (such as the standard VGA adapter in virtual machines) and when a Wayland app shows its own pointer. Set <code>SDE_SWCURSOR=1</code> to always use the drawn pointer.</li>
+          <li>Ships with the next release.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/3741b10">commit 3741b10</a>
+      </li>
+      <li>
+        <div class="when">13 December 2026</div>
         <h3>Smoother desktop, window animations and sharper text</h3>
         <ul>
           <li>Windows now open and close with a short scale-and-fade animation, and minimized windows fly into their thumbnail in the Dock and back out again.</li>
