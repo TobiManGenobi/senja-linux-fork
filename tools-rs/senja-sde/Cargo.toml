@@ -1,0 +1,15 @@
+[package]
+name = "senja-sde"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# Satu pustaka statis berisi semua modul Senja Desktop yang sudah ditulis ulang dalam Rust.
+# Satu .a saja: dua staticlib Rust dalam satu biner akan membawa std masing-masing (simbol ganda).
+# Modul dipilih dengan fitur bernama sama dengan crate-nya (build.sh: --features "$SDE_RS").
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+senja-mixer = { path = "../senja-mixer", optional = true }
+senja-termcore = { path = "../senja-termcore", optional = true }

@@ -1,0 +1,7 @@
+[package]
+name = "senja-termcore"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# ditautkan ke Senja Desktop lewat senja-sde (API C termcore.h); tanpa dependensi

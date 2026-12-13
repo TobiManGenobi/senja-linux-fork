@@ -225,8 +225,9 @@ stage_desktop() {
     # berkas C-nya; daftar: SDE_RS di versions.sh
     . "$SRC/build/rust.sh"
     local rs rslibs= m
-    rs=$(rust_static "$MUSLCC" "$SRC/tools-rs" "$W/tools-rs" $SDE_RS)
-    for m in $SDE_RS; do rslibs="$rslibs $rs/lib${m//-/_}.a"; done
+    # semua modul dalam satu pustaka (senja-sde, satu salinan std); fitur = nama crate modul
+    rs=$(RUST_FEATURES="$SDE_RS" rust_static "$MUSLCC" "$SRC/tools-rs" "$W/tools-rs" senja-sde)
+    rslibs=$rs/libsenja_sde.a
     rm -f "$W/sde/sde"     # pilihan modul bisa berubah tanpa berkas C berubah: selalu tautkan ulang
     make -C "$SRC/desktop" CC="$MUSLCC" BUILD="$W/sde" WL="$W/wl" -j"$JOBS" \
         RUST_MODULES="$SDE_RS" RUST_LIBS="$rslibs $W/tools-rs/unwind/libunwind.a"

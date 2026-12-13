@@ -51,6 +51,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "senja-sde"
+version = "0.1.0"
+dependencies = [
+ "senja-mixer",
+ "senja-termcore",
+]
+
+[[package]]
+name = "senja-termcore"
+version = "0.1.0"
+
+[[package]]
 name = "spk-verify"
 version = "0.1.0"
 dependencies = [

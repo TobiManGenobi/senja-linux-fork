@@ -7,7 +7,7 @@ LDFLAGS += -static -s
 LDLIBS  += -lm -lutil
 
 SRC  := $(wildcard src/*.c)
-# modul yang sudah ditulis ulang dalam Rust (build.sh: RUST_MODULES="senja-mixer", RUST_LIBS=pustaka .a):
+# modul yang sudah ditulis ulang dalam Rust (build.sh: RUST_MODULES="$SDE_RS", RUST_LIBS=libsenja_sde.a):
 # berkas C-nya tidak dikompilasi, pustaka Rust dengan API C yang sama ditautkan
 ifneq ($(RUST_MODULES),)
 SRC  := $(filter-out $(patsubst senja-%,src/%.c,$(RUST_MODULES)),$(SRC))
@@ -35,7 +35,7 @@ $(BUILD)/sde: $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 	@ls -la $@
 
-$(BUILD)/%.o: src/%.c src/sde.h | $(BUILD)
+$(BUILD)/%.o: src/%.c $(wildcard src/*.h) | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/font.o: CFLAGS += -Wno-unused-function

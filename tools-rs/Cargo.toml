@@ -2,7 +2,7 @@
 # Dibangun build.sh: biner statis untuk musl Senja, tanpa dependensi di luar crate libc.
 [workspace]
 resolver = "2"
-members = ["senja-audio", "senja-efiboot", "senja-kexec", "senja-mixer", "senja-mkgpt", "spk-verify"]
+members = ["senja-audio", "senja-efiboot", "senja-kexec", "senja-mixer", "senja-mkgpt", "senja-sde", "senja-termcore", "spk-verify"]
 
 [workspace.package]
 edition = "2021"
