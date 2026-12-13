@@ -7,6 +7,12 @@ LDFLAGS += -static -s
 LDLIBS  += -lm -lutil
 
 SRC  := $(wildcard src/*.c)
+# modul yang sudah ditulis ulang dalam Rust (build.sh: RUST_MODULES="senja-mixer", RUST_LIBS=pustaka .a):
+# berkas C-nya tidak dikompilasi, pustaka Rust dengan API C yang sama ditautkan
+ifneq ($(RUST_MODULES),)
+SRC  := $(filter-out $(patsubst senja-%,src/%.c,$(RUST_MODULES)),$(SRC))
+LDLIBS := $(RUST_LIBS) $(LDLIBS)
+endif
 OBJ  := $(SRC:src/%.c=$(BUILD)/%.o)
 
 # Wayland (WL = keluaran stage wayland: dep/ + gen/). Tanpa WL, sde dibangun tanpa compositor.

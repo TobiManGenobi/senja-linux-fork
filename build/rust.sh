@@ -28,6 +28,7 @@ rust_static() {
         cargo build --release --locked --target "$RT" $(printf -- '-p %s ' "$@") >&2)
     # harus benar-benar statis: tanpa interpreter ELF (musl-gcc tidak mengenal -static-pie)
     local p; for p in "$@"; do
+        [ -f "$out/$RT/release/$p" ] || continue          # pustaka (staticlib): ditautkan oleh pemakainya
         ! readelf -l "$out/$RT/release/$p" | grep -q INTERP || { echo "rust_static: $p tidak statis" >&2; exit 1; }
     done
     echo "$out/$RT/release"

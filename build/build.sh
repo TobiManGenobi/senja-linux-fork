@@ -221,7 +221,15 @@ CROSS
 stage_desktop() {
     stage_wayland
     log "Senja Desktop (sde)"
-    make -C "$SRC/desktop" CC="$MUSLCC" BUILD="$W/sde" WL="$W/wl" -j"$JOBS"
+    # modul sde yang sudah ditulis ulang dalam Rust (tools-rs, API C yang sama) menggantikan
+    # berkas C-nya; daftar: SDE_RS di versions.sh
+    . "$SRC/build/rust.sh"
+    local rs rslibs= m
+    rs=$(rust_static "$MUSLCC" "$SRC/tools-rs" "$W/tools-rs" $SDE_RS)
+    for m in $SDE_RS; do rslibs="$rslibs $rs/lib${m//-/_}.a"; done
+    rm -f "$W/sde/sde"     # pilihan modul bisa berubah tanpa berkas C berubah: selalu tautkan ulang
+    make -C "$SRC/desktop" CC="$MUSLCC" BUILD="$W/sde" WL="$W/wl" -j"$JOBS" \
+        RUST_MODULES="$SDE_RS" RUST_LIBS="$rslibs $W/tools-rs/unwind/libunwind.a"
     # klien uji Wayland (tidak masuk rootfs; untuk pengujian compositor)
     local G=$W/wl/gen P=$W/wl/dep
     "$MUSLCC" -static -Os -Wall -I"$G" -I"$P/usr/include" -o "$W/wl/wltest" "$SRC/tools/wltest.c" \

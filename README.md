@@ -73,9 +73,10 @@ desktop/              source Senja Desktop
 iso/                  konfigurasi bootloader
 build/ports.sh        toolchain GCC (musl) + pembangun paket spk
 ports/NAMA/build      resep paket spk
-tools/                alat sistem kecil dalam C (senja-audio; versi C lama sebagai pembanding)
-tools-rs/             alat sistem yang sudah ditulis ulang dalam Rust
-                      (senja-mkgpt, senja-efiboot, senja-kexec, spk-verify)
+tools/                versi C lama alat sistem (pembanding) + klien uji Wayland/X11
+tools-rs/             alat sistem dalam Rust (senja-mkgpt, senja-efiboot, senja-kexec,
+                      spk-verify, senja-audio) dan modul Senja Desktop yang sudah
+                      dipindah ke Rust (senja-mixer menggantikan desktop/src/mixer.c)
 rootfs/usr/bin/spk    pengelola paket
 ```
 

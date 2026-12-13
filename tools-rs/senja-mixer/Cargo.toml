@@ -1,0 +1,12 @@
+[package]
+name = "senja-mixer"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# rlib untuk senja-audio, staticlib untuk Senja Desktop (C) lewat API mixer.h yang sama
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+libc.workspace = true

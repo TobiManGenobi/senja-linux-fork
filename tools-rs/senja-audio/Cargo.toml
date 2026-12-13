@@ -1,0 +1,9 @@
+[package]
+name = "senja-audio"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+libc.workspace = true
+senja-mixer = { path = "../senja-mixer" }
