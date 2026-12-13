@@ -111,6 +111,9 @@ void fb_readable(void);
 void fb_frame_end(void);        /* semua fb_present() satu frame sudah dikirim */
 int  fb_busy(void);             /* frame lalu masih menunggu vsync */
 int  fb_frame_ms(void);         /* jeda minimum antar-frame tanpa vsync (ms), 0 = ikut vsync */
+int  fb_cursor_set(const u32 *argb, int w, int h, int hx, int hy, int x, int y);   /* 0 = kursor hardware */
+void fb_cursor_move(int x, int y);
+void fb_cursor_hide(void);
 extern int  fb_allow_drm, fb_mm_w;
 extern char fb_info[128];
 

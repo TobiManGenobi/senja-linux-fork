@@ -305,9 +305,85 @@ static int drm_open(int *w, int *h)
     return -1;
 }
 
+/* ---------------------------------------------------------- kursor hardware
+ * Gambar kursor ada di buffer sendiri yang ditumpuk kartu grafis di atas layar
+ * (cursor plane): menggerakkannya cukup satu ioctl, tanpa menggambar ulang scene. */
+static struct { u32 handle, pitch; uint64_t size; u8 *map; int w, h, hx, hy, on, dead; } hc;
+
+static void hc_free(void)
+{
+    if (hc.map) munmap(hc.map, hc.size);
+    if (hc.handle) {
+        struct drm_mode_destroy_dumb d = { .handle = hc.handle };
+        xioctl(dfd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+    }
+    memset(&hc, 0, sizeof hc);
+}
+
+static int hc_alloc(void)
+{
+    struct drm_get_cap cw = { .capability = DRM_CAP_CURSOR_WIDTH }, ch = { .capability = DRM_CAP_CURSOR_HEIGHT };
+    hc.w = xioctl(dfd, DRM_IOCTL_GET_CAP, &cw) || !cw.value ? 64 : (int)MIN(cw.value, 256u);
+    hc.h = xioctl(dfd, DRM_IOCTL_GET_CAP, &ch) || !ch.value ? 64 : (int)MIN(ch.value, 256u);
+    struct drm_mode_create_dumb c = { .width = hc.w, .height = hc.h, .bpp = 32 };
+    if (xioctl(dfd, DRM_IOCTL_MODE_CREATE_DUMB, &c)) return -1;
+    hc.handle = c.handle; hc.pitch = c.pitch; hc.size = c.size;
+    struct drm_mode_map_dumb m = { .handle = c.handle };
+    if (xioctl(dfd, DRM_IOCTL_MODE_MAP_DUMB, &m)) return -1;
+    void *p = mmap(NULL, c.size, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, m.offset);
+    if (p == MAP_FAILED) return -1;
+    hc.map = p;
+    return 0;
+}
+
+/* pasang gambar kursor (ARGB premultiplied) dengan titik panas (hx,hy) lalu tampilkan di (x,y).
+ * 0 = kursor hardware aktif; -1 = tidak didukung (pemanggil memakai kursor software) */
+int fb_cursor_set(const u32 *px, int w, int h, int hx, int hy, int x, int y)
+{
+    if (dfd < 0 || hc.dead) return -1;
+    if (!hc.map && hc_alloc()) goto dead;
+    if (w > hc.w || h > hc.h) { if (hc.on) fb_cursor_hide(); return -1; }
+    memset(hc.map, 0, hc.size);
+    for (int r = 0; r < h; r++) memcpy(hc.map + (size_t)r * hc.pitch, px + (size_t)r * w, (size_t)w * 4);
+    hc.hx = hx; hc.hy = hy;
+    struct drm_mode_cursor2 c2 = { .flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtc_id,
+                                   .x = x - hx, .y = y - hy, .width = hc.w, .height = hc.h,
+                                   .handle = hc.handle, .hot_x = hx, .hot_y = hy };
+    if (xioctl(dfd, DRM_IOCTL_MODE_CURSOR2, &c2)) {
+        struct drm_mode_cursor c = { .flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtc_id,
+                                     .x = x - hx, .y = y - hy, .width = hc.w, .height = hc.h, .handle = hc.handle };
+        if (xioctl(dfd, DRM_IOCTL_MODE_CURSOR, &c)) goto dead;
+    }
+    if (!hc.on) fprintf(stderr, "sde: kursor hardware %dx%d\n", hc.w, hc.h);
+    hc.on = 1;
+    return 0;
+dead:
+    fprintf(stderr, "sde: kursor hardware tidak tersedia (%s), pakai kursor software\n", strerror(errno));
+    hc_free();
+    hc.dead = 1;
+    return -1;
+}
+
+void fb_cursor_move(int x, int y)
+{
+    if (!hc.on) return;
+    struct drm_mode_cursor c = { .flags = DRM_MODE_CURSOR_MOVE, .crtc_id = crtc_id, .x = x - hc.hx, .y = y - hc.hy };
+    xioctl(dfd, DRM_IOCTL_MODE_CURSOR, &c);
+}
+
+void fb_cursor_hide(void)
+{
+    if (!hc.on) return;
+    struct drm_mode_cursor c = { .flags = DRM_MODE_CURSOR_BO, .crtc_id = crtc_id };   /* handle 0 = sembunyikan */
+    xioctl(dfd, DRM_IOCTL_MODE_CURSOR, &c);
+    hc.on = 0;
+}
+
 static void drm_close(void)
 {
     fprintf(stderr, "sde: %ld frame, %ld page flip\n", n_present, n_flip);
+    fb_cursor_hide();
+    hc_free();
     acc.n = 0;
     last_s = NULL;
     drm_wait_flip(50);

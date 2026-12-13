@@ -1680,24 +1680,23 @@ static Rect cursor_rect(void)
     return r;
 }
 
-static void draw_cursor(void)
+/* kursor bawaan berbentuk shape dengan titik panas di (x,y) */
+static void draw_cursor_shape(Surface *s, int shape, int x0, int y0)
 {
-    Rect wc;
-    if (wl_cursor(&wc)) { wl_draw_cursor(&scene, cur_x, cur_y); return; }   /* kursor dari aplikasi Wayland */
     const char **bm = CUR_ARROW_BM;
     int n = COUNT(CUR_ARROW_BM), ox = 0, oy = 0;
-    if (cur_shape == CUR_TEXT) { bm = CUR_TEXT_BM; n = COUNT(CUR_TEXT_BM); ox = 3; oy = 7; }
-    else if (cur_shape == CUR_HAND) { bm = CUR_HAND_BM; n = COUNT(CUR_HAND_BM); ox = 5; oy = 0; }
-    if (cur_shape == CUR_RESIZE) {
-        float x = cur_x, y = cur_y, d = SC(7);
+    if (shape == CUR_TEXT) { bm = CUR_TEXT_BM; n = COUNT(CUR_TEXT_BM); ox = 3; oy = 7; }
+    else if (shape == CUR_HAND) { bm = CUR_HAND_BM; n = COUNT(CUR_HAND_BM); ox = 5; oy = 0; }
+    if (shape == CUR_RESIZE) {
+        float x = x0, y = y0, d = SC(7);
         for (int pass = 0; pass < 2; pass++) {
             u32 c = pass ? HEX(0x000000) : HEX(0xFFFFFF);
             float wd = pass ? SC(1.4f) : SC(3.4f);
-            draw_line(&scene, x - d, y - d, x + d, y + d, wd, c);
-            draw_line(&scene, x - d, y - d, x - d + SC(4), y - d, wd, c);
-            draw_line(&scene, x - d, y - d, x - d, y - d + SC(4), wd, c);
-            draw_line(&scene, x + d, y + d, x + d - SC(4), y + d, wd, c);
-            draw_line(&scene, x + d, y + d, x + d, y + d - SC(4), wd, c);
+            draw_line(s, x - d, y - d, x + d, y + d, wd, c);
+            draw_line(s, x - d, y - d, x - d + SC(4), y - d, wd, c);
+            draw_line(s, x - d, y - d, x - d, y - d + SC(4), wd, c);
+            draw_line(s, x + d, y + d, x + d - SC(4), y + d, wd, c);
+            draw_line(s, x + d, y + d, x + d, y + d - SC(4), wd, c);
         }
         return;
     }
@@ -1705,9 +1704,62 @@ static void draw_cursor(void)
         for (int x = 0; bm[y][x]; x++) {
             char ch = bm[y][x];
             if (ch == ' ') continue;
-            u32 c = (ch == 'X') ? (cur_shape == CUR_TEXT ? HEX(0x000000) : HEX(0xFFFFFF)) : (cur_shape == CUR_TEXT ? HEX(0xFFFFFF) : HEX(0x000000));
-            fill_rect(&scene, cur_x + (x - ox) * S, cur_y + (y - oy) * S, S, S, c);
+            u32 c = (ch == 'X') ? (shape == CUR_TEXT ? HEX(0x000000) : HEX(0xFFFFFF)) : (shape == CUR_TEXT ? HEX(0xFFFFFF) : HEX(0x000000));
+            fill_rect(s, x0 + (x - ox) * S, y0 + (y - oy) * S, S, S, c);
         }
+}
+
+/* Kursor hardware: dipakai bila kartu grafis punya cursor plane dan kursor bukan milik
+ * aplikasi Wayland. Gerakan mouse lalu tidak menggambar ulang layar sama sekali. */
+static int hw_cur, hw_shape = -1, hw_off = -1;    /* hw_off: SDE_SWCURSOR=1 atau tidak didukung */
+
+/* gambar kursor ke ARGB premultiplied: digambar di atas hitam dan di atas putih,
+ * selisihnya memberi alpha (anti-aliasing draw_line ikut terbawa) */
+static int hw_cursor_upload(int shape)
+{
+    int w = SC(24), h = SC(28), hx = SC(8), hy = SC(8);
+    Surface b = { 0 }, wt = { 0 };
+    if (surf_alloc(&b, w, h) || surf_alloc(&wt, w, h)) { surf_free(&b); surf_free(&wt); return -1; }
+    for (int i = 0; i < w * h; i++) { b.px[i] = HEX(0x000000); wt.px[i] = HEX(0xFFFFFF); }
+    Rect clip = gfx_get_clip();
+    gfx_noclip(&b);
+    draw_cursor_shape(&b, shape, hx, hy);
+    draw_cursor_shape(&wt, shape, hx, hy);
+    gfx_clip(clip);
+    for (int i = 0; i < w * h; i++) {
+        u32 k = b.px[i], l = wt.px[i];
+        int d = MAX(MAX((int)((l >> 16) & 255) - (int)((k >> 16) & 255), (int)((l >> 8) & 255) - (int)((k >> 8) & 255)),
+                    (int)(l & 255) - (int)(k & 255));
+        int a = 255 - CLAMP(d, 0, 255);
+        b.px[i] = ((u32)a << 24) | (k & 0xFFFFFF);
+    }
+    int r = fb_cursor_set(b.px, w, h, hx, hy, cur_x, cur_y);
+    surf_free(&b); surf_free(&wt);
+    return r;
+}
+
+/* pilih kursor hardware/software sesuai keadaan sekarang; dipanggil sebelum tiap frame */
+static void sync_cursor(void)
+{
+    Rect wc;
+    if (hw_off < 0) hw_off = getenv("SDE_SWCURSOR") != NULL;
+    int want = !headless && !hw_off && !wl_cursor(&wc);
+    if (want && hw_shape != cur_shape) {
+        if (hw_cursor_upload(cur_shape)) { want = 0; hw_shape = -1; hw_off = 1; }
+        else hw_shape = cur_shape;
+    }
+    if (want == hw_cur) return;
+    if (!want) { fb_cursor_hide(); hw_shape = -1; }
+    hw_cur = want;
+    wm_damage(cursor_rect());           /* kursor software muncul/hilang dari scene */
+}
+
+static void draw_cursor(void)
+{
+    Rect wc;
+    if (hw_cur) return;
+    if (wl_cursor(&wc)) { wl_draw_cursor(&scene, cur_x, cur_y); return; }   /* kursor dari aplikasi Wayland */
+    draw_cursor_shape(&scene, cur_shape, cur_x, cur_y);
 }
 
 /* ------------------------------------------------------------ gambar jendela */
@@ -1920,6 +1972,7 @@ static void render(void)
         if (w->anim_open && !w->closing && !w->dirty) { w->anim_open = 0; if (!w->minimized) anim_win(w, AN_OPEN); }
     }
     anim_tick();
+    sync_cursor();
     Rect list[DMG_MAX];
     int nl = ndmg;
     memcpy(list, dmg, sizeof(Rect) * nl);
@@ -2057,14 +2110,22 @@ static int resize_edges(Window *w, int x, int y)
 
 static void set_cursor(int shape)
 {
-    if (shape != cur_shape) { cur_shape = shape; wm_damage(cursor_rect()); }
+    if (shape == cur_shape) return;
+    cur_shape = shape;
+    if (hw_cur) sync_cursor();          /* ganti gambar di cursor plane saja */
+    else wm_damage(cursor_rect());
 }
 
 static void handle_motion(Event *e)
 {
-    wm_damage(cursor_rect());
-    cur_x = e->x; cur_y = e->y;
-    wm_damage(cursor_rect());
+    if (hw_cur) {                       /* cukup geser cursor plane, scene tidak berubah */
+        cur_x = e->x; cur_y = e->y;
+        fb_cursor_move(cur_x, cur_y);
+    } else {
+        wm_damage(cursor_rect());
+        cur_x = e->x; cur_y = e->y;
+        wm_damage(cursor_rect());
+    }
 
     if (DR.mode == DR_MOVE) {
         Window *w = DR.w;
