@@ -1,0 +1,10 @@
+[package]
+name = "senja-input"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# input Senja Desktop (evdev: keyboard, mouse, tablet, touchpad, layar sentuh), API input sde.h
+# yang sama dengan desktop/src/input.c; ditautkan lewat senja-sde
+[dependencies]
+libc.workspace = true

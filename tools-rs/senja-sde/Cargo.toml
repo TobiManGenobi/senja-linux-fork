@@ -13,5 +13,6 @@ crate-type = ["staticlib"]
 [dependencies]
 senja-font = { path = "../senja-font", optional = true }
 senja-gfx = { path = "../senja-gfx", optional = true }
+senja-input = { path = "../senja-input", optional = true }
 senja-mixer = { path = "../senja-mixer", optional = true }
 senja-termcore = { path = "../senja-termcore", optional = true }
