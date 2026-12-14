@@ -76,7 +76,7 @@ run:
 
 run-uefi:
 	qemu-system-x86_64 $(QEMU_COMMON) -cdrom $(ISO) -boot d \
-	  -bios $$(dirname $$(dirname $$(command -v qemu-system-x86_64)))/share/qemu/edk2-x86_64-code.fd
+	  -bios $$(for f in /usr/share/OVMF/OVMF_CODE_4M.fd $$(dirname $$(dirname $$(command -v qemu-system-x86_64)))/share/qemu/edk2-x86_64-code.fd; do [ -f "$$f" ] && { echo $$f; break; }; done)
 
 clean:
 	$(DOCKER) run $(RUNARGS) $(IMAGE) bash /src/build/build.sh clean

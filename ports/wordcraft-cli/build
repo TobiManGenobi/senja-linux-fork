@@ -7,37 +7,20 @@ sha256=591acb9da7bda62b7f1027d2489676c7244a677371da760581b861ecf57cc143
 deps="fonts-office"
 nosysroot=1
 
-# Rust (rustup + toolchain dipatok) di $HOSTTOOLS; biner musl statis, tanpa dependensi.
-# Linker = GCC cross Senja (musl + libstdc++ statis untuk bagian C/C++ seperti harfbuzz)
-RUSTUP_VER=1.29.3
-RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
-RUST_VER=1.100.1
+# Rust bersama ports.sh (host_rust: rustc+cargo+std musl dipatok di versions.sh).
+# Biner musl statis, tanpa dependensi; linker = GCC cross Senja (libstdc++ statis untuk C/C++).
 RT=x86_64-unknown-linux-musl
-export RUSTUP_HOME=$HOSTTOOLS/rustup CARGO_HOME=$HOSTTOOLS/cargo
-
-hostbuild() {
-    # std Rust untuk musl butuh libunwind.a dari folder self-contained-nya (hanya itu yang diambil)
-    local U=$S/.unwind
-    mkdir -p "$U"
-    cp "$(PATH="$CARGO_HOME/bin:$PATH" rustc +"$RUST_VER" --print sysroot)/lib/rustlib/$RT/lib/self-contained/libunwind.a" "$U/"
-    [ -x "$CARGO_HOME/bin/rustup" ] || {
-        local f; f=$(fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VER/x86_64-unknown-linux-gnu/rustup-init" "rustup-init-$RUSTUP_VER")
-        echo "$RUSTUP_SHA256  $f" | sha256sum -c --quiet - || { echo "checksum rustup-init salah" >&2; exit 1; }
-        chmod +x "$f"
-        "$f" -y -q --no-modify-path --profile minimal --default-toolchain none
-    }
-    "$CARGO_HOME/bin/rustup" toolchain install "$RUST_VER" --profile minimal -t "$RT" >/dev/null
-}
 
 build() {
+    host_rust
     # std Rust untuk musl butuh libunwind.a dari folder self-contained-nya (hanya itu yang diambil)
     local U=$S/.unwind
     mkdir -p "$U"
-    cp "$(PATH="$CARGO_HOME/bin:$PATH" rustc +"$RUST_VER" --print sysroot)/lib/rustlib/$RT/lib/self-contained/libunwind.a" "$U/"
+    cp "$("$HOSTTOOLS/rust/bin/rustc" --print sysroot)/lib/rustlib/$RT/lib/self-contained/libunwind.a" "$U/"
     # build.rs crate berjalan di host: jangan pakai compiler target untuk itu
     env -u CC -u CXX -u AR -u RANLIB -u LD -u STRIP -u NM -u CFLAGS -u CXXFLAGS -u LDFLAGS \
         -u PKG_CONFIG_SYSROOT_DIR -u PKG_CONFIG_LIBDIR \
-        PATH="$CARGO_HOME/bin:$PATH" RUSTUP_TOOLCHAIN="$RUST_VER" \
+        PATH="$HOSTTOOLS/rust/bin:$PATH" CARGO_HOME=$W/cargo \
         CC_x86_64_unknown_linux_musl=$TARGET-gcc CXX_x86_64_unknown_linux_musl=$TARGET-g++ \
         AR_x86_64_unknown_linux_musl=$TARGET-ar \
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=$TARGET-gcc \

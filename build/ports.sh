@@ -55,13 +55,13 @@ stage_toolchain() {
     ln -sfn ../usr/lib/libc.so "$TCSYS/lib/ld-musl-x86_64.so.1"
 
     local b=$W/src/binutils g=$W/src/gcc
-    unpack "$(fetch "$BINUTILS_URL")" "$b"
+    unpack "$(fetch_sum "$BINUTILS_URL" "$BINUTILS_SHA256")" "$b"
     mkdir -p "$b/build"
     (cd "$b/build" && ../configure --target=$TARGET --prefix="$TC" --with-sysroot="$TCSYS" \
         --disable-nls --disable-werror --disable-multilib --disable-gprofng --enable-deterministic-archives >/dev/null \
      && make -j"$JOBS" >/dev/null && make install >/dev/null)
 
-    unpack "$(fetch "$GCC_URL")" "$g"
+    unpack "$(fetch_sum "$GCC_URL" "$GCC_SHA256")" "$g"
     mkdir -p "$g/build"
     (cd "$g/build" && ../configure --target=$TARGET --prefix="$TC" --with-sysroot="$TCSYS" \
         --enable-languages=c,c++ --disable-multilib --disable-nls --disable-werror \
@@ -164,15 +164,23 @@ build_one() {
 
         # rapikan isi paket
         cd "$PKG"
+        # selamatkan LICENSE*/COPYING* sebelum doc dibuang (basename yang sudah ada dilewati)
+        local licd=$PKG/usr/share/licenses/$name
+        { find "$PKG/usr/share/doc" "$PKG/usr/share" -maxdepth 4 \
+            \( -iname 'LICENSE*' -o -iname 'COPYING*' \) -type f 2>/dev/null
+          find "$PKG" -maxdepth 2 \( -iname 'LICENSE*' -o -iname 'COPYING*' \) -type f 2>/dev/null
+        } | sort -u | while IFS= read -r lf; do
+            [ -f "$licd/$(basename "$lf")" ] || { mkdir -p "$licd"; cp "$lf" "$licd/"; }
+        done || true
         rm -rf usr/share/info usr/share/doc usr/share/gtk-doc usr/share/locale
         find . -name '*.la' -delete
         if [ -z "$nostrip" ]; then
-            find . -type f | while read -r x; do
+            find . -type f 2>/dev/null | while read -r x; do
                 case "$(file -b "$x")" in
                     ELF*executable*|ELF*shared\ object*) $TARGET-strip --strip-unneeded "$x" 2>/dev/null || true ;;
                     current\ ar\ archive*) $TARGET-strip --strip-debug "$x" 2>/dev/null || true ;;
                 esac
-            done
+            done || true
         fi
         # header + library ikut ke sysroot agar paket berikutnya bisa memakainya
         [ -n "$nosysroot" ] || { cp -a "$PKG/." "$TCSYS/"; mkdir -p "$TCSYS/.spk"; touch "$mark"; }
@@ -312,7 +320,7 @@ stage_index() {
     log "INDEX repo"
     [ -f "$KEYDIR/spk.key" ] || { echo "belum ada kunci: jalankan keygen" >&2; exit 1; }
     local tmp; tmp=$(mktemp -d)
-    : > "$REPO/INDEX.new"
+    printf 'E:%s\n\n' "$(date -u +%s)" > "$REPO/INDEX.new"
     for f in "$REPO"/*.spk; do
         [ -e "$f" ] || continue
         unsquashfs -q -n -d "$tmp/x" "$f" .spk/info >/dev/null

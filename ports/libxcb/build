@@ -4,11 +4,11 @@ license=MIT
 url=https://www.x.org/releases/individual/lib/libxcb-$version.tar.xz
 sha256=599ebf9996710fea71622e6e184f3a8ad5b43d0e5fa8c4e407123c88a59a6d55
 deps="libxau"
-makedeps="xcb-proto xorgproto"
+makedeps="python xcb-proto xorgproto"
 build() {
     ./configure $HOSTCONF --disable-static --disable-devel-docs --without-doxygen
-    # lokasi xcb-proto dibaca dari variabel pkg-config, yang tidak diberi awalan sysroot
-    local py; py=$(ls -d "$SYSROOT"/usr/lib/python3*/site-packages | head -1)
+    # lokasi xcb-proto dari variabel pkg-config pythondir (sudah berawalan sysroot lewat ${pc_sysrootdir})
+    local py; py=$(pkg-config --variable=pythondir xcb-proto)
     local mv="XCBPROTO_XCBINCLUDEDIR=$SYSROOT/usr/share/xcb XCBPROTO_XCBPYTHONDIR=$py"
     make -j"$JOBS" $mv
     make install DESTDIR="$PKG" $mv

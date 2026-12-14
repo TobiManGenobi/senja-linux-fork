@@ -25,6 +25,7 @@ echo "data disk: $(du -h "$DATAIMG" | cut -f1)"
 # ---------------- Windows: QEMU portable + ISO + launcher
 qexe=$W/dl/$(basename "$QEMU_WIN_URL")
 [ -s "$qexe" ] || curl -fsSL -o "$qexe" "$QEMU_WIN_URL"
+echo "$QEMU_WIN_SHA256  $qexe" | sha256sum -c --quiet - || { echo "checksum QEMU salah: $qexe" >&2; exit 1; }
 q=$W/qemu-win; rm -rf "$q"; mkdir -p "$q"
 7z x -y -o"$q" "$qexe" >/dev/null
 P=$W/pkg-win/senja-linux-$V; rm -rf "$W/pkg-win"; mkdir -p "$P/qemu/share"
@@ -46,7 +47,8 @@ for b in bios-256k.bin vgabios-stdvga.bin kvmvapic.bin linuxboot_dma.bin multibo
     cp "$q/share/$b" "$P/qemu/share/" 2>/dev/null || true
 done
 cp -r "$q/share/keymaps" "$P/qemu/share/" 2>/dev/null || true
-cp "$q/COPYING" "$P/qemu/COPYING.txt" 2>/dev/null || true
+[ -f "$q/COPYING" ] || { echo "COPYING QEMU tidak ada di installer" >&2; exit 1; }
+cp "$q/COPYING" "$P/qemu/COPYING.txt"
 cp "$ISO" "$P/senja-linux.iso"
 cp "$DATAIMG" "$P/senja-data.qcow2"
 cp "$SRC/package/windows/Start-Senja.bat" "$SRC/package/windows/README.txt" "$P/"
@@ -69,11 +71,15 @@ tar -C "$SRC" --exclude='./out' --exclude='./desktop/build' --exclude='./website
     --transform "s,^\.,senja-linux-$V-src," -czf "$R/senja-linux-$V-src.tar.gz" .
 mkdir -p "$R/upstream"
 for f in "$LINUX_URL" "$MUSL_URL" "$BUSYBOX_URL" "$SYSLINUX_URL" "$MAKE_URL" "$LUA_URL" "$MICROPY_URL" \
-         "$LIBNL_URL" "$WPA_URL" "$IW_URL" "$WIFI_OPENSSL_URL" "$REGDB_URL" "$E2FS_URL"; do
+         "$LIBNL_URL" "$WPA_URL" "$IW_URL" "$WIFI_OPENSSL_URL" "$REGDB_URL" "$E2FS_URL" \
+         "$BINUTILS_URL" "$GCC_URL" "$QEMU_WIN_URL" \
+         "$LIBFFI_URL" "$WAYLAND_URL" "$WLPROTO_URL" "$XKBCOMMON_URL" "$XKBCONFIG_URL" \
+         "$XCBPROTO_URL" "$XORGPROTO_URL" "$LIBXAU_URL" "$LIBXCB_URL" "$MESON_URL"; do
     cp "$W/dl/$(basename "$f")" "$R/upstream/"
 done
 cp "$W/dl/tcc-$TCC_COMMIT.tar.gz" "$R/upstream/"
 cp "$W/dl/tweetnacl.c" "$W/dl/tweetnacl.h" "$R/upstream/"
+cp "$W/dl/ui-font.ttf" "$W/dl/mono-font.ttf" "$W/dl/Inter-OFL.txt" "$W/dl/JetBrainsMono-OFL.txt" "$R/upstream/"
 # ISO dev membawa paket dari ports/: source upstream tiap paket ikut (lisensi GPL dll.).
 # Paket yang diambil dari repo belum tentu punya source di $W/dl: unduh + periksa sha256 resepnya.
 # Resep biner resmi (nosrc=1, mis. nodejs) dilewati.
@@ -95,5 +101,35 @@ if [ -f "$DEV" ] && [ -f "$OUT/dev-pkgs.list" ]; then
     done < "$OUT/dev-pkgs.list"
 fi
 
+# berkas font sekunder fonts-office (tabel EXTRA resepnya): salin yang ada di $W/dl
+( set +eu
+  GF= EXTRA=
+  . "$SRC/ports/fonts-office/build" >/dev/null 2>&1
+  mkdir -p "$R/upstream/ports"
+  echo "$EXTRA" | while read -r p _; do
+      [ -n "$p" ] || continue
+      f=$W/dl/gf-${p//\//-}
+      [ -f "$f" ] && cp "$f" "$R/upstream/ports/"
+  done ) || exit 1
+
+# crates Rust: vendor workspace tools-rs + port Rust yang sourcenya tersedia
+mkdir -p "$R/upstream/crates"
+CARGO=$W/hosttools/rust/bin/cargo
+[ -x "$CARGO" ] || { echo "cargo tidak ada ($CARGO): vendor crates gagal" >&2; exit 1; }
+export PATH="$W/hosttools/rust/bin:$PATH" CARGO_HOME=${CARGO_HOME:-$W/cargo}
+"$CARGO" vendor --locked --manifest-path "$SRC/tools-rs/Cargo.toml" "$R/upstream/crates/tools-rs" >/dev/null \
+    || { echo "cargo vendor tools-rs gagal" >&2; exit 1; }
+for n in wordcraft gridcraft wordcraft-cli; do
+    d=
+    for c in "$W/src/$n" "$W/pkgbuild/$n/src"; do
+        [ -f "$c/Cargo.toml" ] && d=$c && break
+    done
+    [ -n "$d" ] || continue
+    "$CARGO" vendor --locked --manifest-path "$d/Cargo.toml" "$R/upstream/crates/$n" >/dev/null \
+        || { echo "cargo vendor $n gagal" >&2; exit 1; }
+done
+
 (cd "$R" && sha256sum *.iso *.zip *.tar.gz > SHA256SUMS && cd upstream && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+[ -f "$SRC/.keys/spk.key" ] || { echo "ERROR: .keys/spk.key tidak ada - SHA256SUMS tidak ditandatangani" >&2; exit 1; }
+openssl pkeyutl -sign -inkey "$SRC/.keys/spk.key" -rawin -in "$R/SHA256SUMS" -out "$R/SHA256SUMS.sig"
 ls -la "$R" "$R/upstream"

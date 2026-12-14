@@ -45,23 +45,25 @@ unpack() { # unpack ARCHIVE DIRNAME  -> $W/src/DIRNAME (bersih)
 # --------------------------------------------------------------------------
 stage_fetch() {
     log "Mengunduh source upstream"
-    fetch "$LINUX_URL" >/dev/null
-    fetch "$MUSL_URL" >/dev/null
-    fetch "$BUSYBOX_URL" >/dev/null
-    fetch "$SYSLINUX_URL" >/dev/null
-    fetch "$TCC_URL" "tcc-${TCC_COMMIT}.tar.gz" >/dev/null
-    fetch "$MAKE_URL" >/dev/null
-    fetch "$LUA_URL" >/dev/null
-    fetch "$MICROPY_URL" >/dev/null
-    fetch "$FONT_UI_URL" ui-font.ttf >/dev/null
-    fetch "$FONT_MONO_URL" mono-font.ttf >/dev/null
-    fetch "$TWEETNACL_URL" >/dev/null
-    fetch "$TWEETNACL_H_URL" >/dev/null
-    fetch "$LIBNL_URL" >/dev/null
-    fetch "$WPA_URL" >/dev/null
-    fetch "$IW_URL" >/dev/null
-    fetch "$WIFI_OPENSSL_URL" >/dev/null
-    fetch "$REGDB_URL" >/dev/null
+    fetch_sum "$LINUX_URL" "$LINUX_SHA256" >/dev/null
+    fetch_sum "$MUSL_URL" "$MUSL_SHA256" >/dev/null
+    fetch_sum "$BUSYBOX_URL" "$BUSYBOX_SHA256" >/dev/null
+    fetch_sum "$SYSLINUX_URL" "$SYSLINUX_SHA256" >/dev/null
+    fetch_sum "$TCC_URL" "$TCC_SHA256" "tcc-${TCC_COMMIT}.tar.gz" >/dev/null
+    fetch_sum "$MAKE_URL" "$MAKE_SHA256" >/dev/null
+    fetch_sum "$LUA_URL" "$LUA_SHA256" >/dev/null
+    fetch_sum "$MICROPY_URL" "$MICROPY_SHA256" >/dev/null
+    fetch_sum "$FONT_UI_URL" "$FONT_UI_SHA256" ui-font.ttf >/dev/null
+    fetch_sum "$FONT_MONO_URL" "$FONT_MONO_SHA256" mono-font.ttf >/dev/null
+    fetch_sum "$FONT_UI_OFL_URL" "$FONT_UI_OFL_SHA256" Inter-OFL.txt >/dev/null
+    fetch_sum "$FONT_MONO_OFL_URL" "$FONT_MONO_OFL_SHA256" JetBrainsMono-OFL.txt >/dev/null
+    fetch_sum "$TWEETNACL_URL" "$TWEETNACL_SHA256" >/dev/null
+    fetch_sum "$TWEETNACL_H_URL" "$TWEETNACL_H_SHA256" >/dev/null
+    fetch_sum "$LIBNL_URL" "$LIBNL_SHA256" >/dev/null
+    fetch_sum "$WPA_URL" "$WPA_SHA256" >/dev/null
+    fetch_sum "$IW_URL" "$IW_SHA256" >/dev/null
+    fetch_sum "$WIFI_OPENSSL_URL" "$WIFI_OPENSSL_SHA256" >/dev/null
+    fetch_sum "$REGDB_URL" "$REGDB_SHA256" >/dev/null
 }
 
 # --------------------------------------------------------------------------
@@ -121,6 +123,7 @@ stage_fonts() {
     mv "$f/ui-b.sub.ttf"   "$f/Inter-SemiBold.ttf"
     mv "$f/mono-r.sub.ttf" "$f/JetBrainsMono-Regular.ttf"
     mv "$f/mono-b.sub.ttf" "$f/JetBrainsMono-Bold.ttf"
+    cp "$DL/Inter-OFL.txt" "$DL/JetBrainsMono-OFL.txt" "$f/"
     rm -f "$f"/ui-?.ttf "$f"/mono-?.ttf
     ls -la "$f"
     mark fonts-kern
@@ -131,8 +134,8 @@ stage_fonts() {
 # Wayland: sde menjadi compositor. libwayland-server + libffi statis (musl),
 # kode protokol xdg, dan peta keyboard xkb (di-generate dengan alat host).
 # Klien uji (wltest) ikut dibangun dengan libwayland-client.
-fetch_sum() { # fetch_sum URL SHA256 -> path (checksum diperiksa)
-    local f; f=$(fetch "$1")
+fetch_sum() { # fetch_sum URL SHA256 [nama-file] -> path (checksum diperiksa)
+    local f; f=$(fetch "$1" "${3:-}")
     echo "$2  $f" | sha256sum -c --quiet - >&2 || { echo "checksum salah: $f" >&2; exit 1; }
     echo "$f"
 }
@@ -249,7 +252,7 @@ stage_desktop() {
 stage_tools() {
     log "spk-verify"
     local t=$W/tools; mkdir -p "$t"
-    cp "$(fetch "$TWEETNACL_URL")" "$(fetch "$TWEETNACL_H_URL")" "$t/"
+    cp "$(fetch_sum "$TWEETNACL_URL" "$TWEETNACL_SHA256")" "$(fetch_sum "$TWEETNACL_H_URL" "$TWEETNACL_H_SHA256")" "$t/"
     "$MUSLCC" -static -Os -Wall -I"$t" -o "$t/spk-verify" "$SRC/tools/spk-verify.c" "$t/tweetnacl.c"
     strip "$t/spk-verify"
     "$MUSLCC" -static -Os -Wall -o "$t/senja-audio" "$SRC/tools/senja-audio.c" -lm
@@ -264,9 +267,13 @@ stage_tools() {
     local rs; rs=$(rust_static "$MUSLCC" "$SRC/tools-rs" "$W/tools-rs" $TOOLS_RS)
     mkdir -p "$t/c"
     for p in $TOOLS_RS; do
-        mv "$t/$p" "$t/c/$p"; cp "$rs/$p" "$t/$p"
+        # senja-elfprobe hanya punya versi Rust (tanpa versi C di tools/)
+        if [ -e "$t/$p" ]; then mv "$t/$p" "$t/c/$p"; fi
+        cp "$rs/$p" "$t/$p"
     done
-    ls -la "$t/spk-verify" "$t/senja-audio" "$t/senja-kexec" "$t/senja-mkgpt" "$t/senja-efiboot"
+    # stub runtime AppImage (diinstal ke /usr/share/senja oleh stage_rootfs)
+    cp "$(fetch_sum "$APPIMAGE_RUNTIME_URL" "$APPIMAGE_RUNTIME_SHA256")" "$t/appimage-runtime"
+    ls -la "$t/spk-verify" "$t/senja-audio" "$t/senja-kexec" "$t/senja-mkgpt" "$t/senja-efiboot" "$t/senja-elfprobe"
     stage_e2fs
 }
 
@@ -275,8 +282,7 @@ stage_e2fs() {
     local D=$W/e2fs
     [ -x "$D/sbin/e2fsck" ] && [ "$(cat "$D/.ver" 2>/dev/null)" = "$E2FS_VER" ] && return
     log "e2fsprogs $E2FS_VER (mke2fs, e2fsck, tune2fs)"
-    local a; a=$(fetch "$E2FS_URL")
-    echo "$E2FS_SHA256  $a" | sha256sum -c --quiet || { echo "checksum e2fsprogs salah" >&2; exit 1; }
+    local a; a=$(fetch_sum "$E2FS_URL" "$E2FS_SHA256")
     local e; e=$(unpack "$a" e2fsprogs)
     (cd "$e" && CC="$MUSLCC" CFLAGS="-Os" LDFLAGS="-static" ./configure --host=x86_64-linux-musl --prefix=/usr \
         --disable-nls --disable-elf-shlibs --disable-fuse2fs --disable-uuidd --disable-defrag --disable-debugfs \
@@ -301,11 +307,11 @@ stage_wifi() {
     rm -rf "$D" "$W/wifi-dep"; mkdir -p "$P" "$D/usr/sbin"
     local CF="-Os -ffunction-sections -fdata-sections" LF="-static -Wl,--gc-sections"
 
-    local l; l=$(unpack "$(fetch "$LIBNL_URL")" libnl)
+    local l; l=$(unpack "$(fetch_sum "$LIBNL_URL" "$LIBNL_SHA256")" libnl)
     (cd "$l" && CC="$MUSLCC" CFLAGS="$CF" ./configure --prefix=/usr --disable-shared --enable-static \
         --disable-cli --disable-debug >/dev/null && make -j"$JOBS" >/dev/null && make install DESTDIR="$P" >/dev/null)
 
-    local o; o=$(unpack "$(fetch "$WIFI_OPENSSL_URL")" wifi-openssl)
+    local o; o=$(unpack "$(fetch_sum "$WIFI_OPENSSL_URL" "$WIFI_OPENSSL_SHA256")" wifi-openssl)
     (cd "$o" && CC="$MUSLCC" ./Configure linux-x86_64 --prefix=/usr --libdir=lib no-shared no-tests no-docs \
         no-engine no-module no-dso no-async no-afalgeng no-apps no-ssl3 no-weak-ssl-ciphers \
         no-quic no-cms no-ts no-srp no-ct no-comp no-sm2 no-sm3 no-sm4 no-idea \
@@ -313,7 +319,7 @@ stage_wifi() {
         no-dtls no-psk no-ec2m no-gost no-cmp no-ui-console no-docs $CF >/dev/null \
      && make -j"$JOBS" build_libs >/dev/null && make install_dev DESTDIR="$P" >/dev/null)
 
-    local w; w=$(unpack "$(fetch "$WPA_URL")" wpa_supplicant)
+    local w; w=$(unpack "$(fetch_sum "$WPA_URL" "$WPA_SHA256")" wpa_supplicant)
     cat > "$w/wpa_supplicant/.config" <<'CFG'
 CONFIG_DRIVER_NL80211=y
 CONFIG_LIBNL32=y
@@ -342,7 +348,7 @@ CFG
         LIBS="-lssl -lcrypto -lnl-genl-3 -lnl-3 -lpthread -lm" wpa_supplicant wpa_cli >/dev/null
     install -m755 "$w"/wpa_supplicant/{wpa_supplicant,wpa_cli} "$D/usr/sbin/"
 
-    local i; i=$(unpack "$(fetch "$IW_URL")" iw)
+    local i; i=$(unpack "$(fetch_sum "$IW_URL" "$IW_SHA256")" iw)
     make -C "$i" -j"$JOBS" CC="$MUSLCC" CFLAGS="$CF -I$P/usr/include/libnl3 -DCONFIG_LIBNL30" \
         LDFLAGS="$LF -L$P/usr/lib" NLLIBNAME=libnl-3.0 NL3xFOUND=Y \
         LIBS="-lnl-genl-3 -lnl-3" PKG_CONFIG=false >/dev/null
@@ -434,14 +440,16 @@ EOF
     install -Dm755 "$W/sde/sde" usr/bin/sde
     install -Dm755 "$W/tools/spk-verify" usr/bin/spk-verify
     install -Dm755 "$W/tools/senja-audio" usr/bin/senja-audio
+    install -Dm755 "$W/tools/senja-elfprobe" usr/bin/senja-elfprobe
     install -Dm755 "$W/tools/senja-kexec" usr/sbin/senja-kexec
     install -Dm755 "$W/tools/senja-mkgpt" usr/sbin/senja-mkgpt
     install -Dm755 "$W/tools/senja-efiboot" usr/sbin/senja-efiboot
+    install -Dm644 "$W/tools/appimage-runtime" usr/share/senja/appimage-runtime
     for f in mke2fs tune2fs e2fsck; do rm -f "sbin/$f"; install -m755 "$W/e2fs/sbin/$f" "sbin/$f"; done
     ln -sf mke2fs sbin/mkfs.ext4; ln -sf e2fsck sbin/fsck.ext4; ln -sf tune2fs sbin/e2label
     [ -s etc/spk/senja.pub ] || { echo "rootfs/etc/spk/senja.pub kosong: jalankan 'ports.sh keygen'" >&2; exit 1; }
     mkdir -p usr/share/fonts/senja
-    cp "$W"/fonts/*.ttf usr/share/fonts/senja/
+    cp "$W"/fonts/*.ttf "$W"/fonts/*.txt usr/share/fonts/senja/
 
     # libc (untuk program yang dibuat di dalam Senja dengan tcc)
     mkdir -p usr/include usr/lib
@@ -522,9 +530,8 @@ stage_drivers() {
         printf '%s\n' 'ath12k/WCN7850/hw2.0/*'
     } | sort -u > "$P/fw.list"
     python3 "$SRC/build/pick-firmware.py" "$W/src/linux-firmware" "$FIRMWARE_TAG" "$FIRMWARE_GIT" \
-        "$P/fw.list" "$P/root/firmware"
-    local r; r=$(fetch "$REGDB_URL")
-    echo "$REGDB_SHA256  $r" | sha256sum -c --quiet || { echo "checksum wireless-regdb salah" >&2; exit 1; }
+        "$P/fw.list" "$P/root/firmware" "$FIRMWARE_COMMIT"
+    local r; r=$(fetch_sum "$REGDB_URL" "$REGDB_SHA256")
     tar -xJf "$r" -C "$P/root/firmware" --strip-components=1 --wildcards '*/regulatory.db' '*/regulatory.db.p7s'
     tar -xJOf "$r" --wildcards '*/LICENSE' > "$P/root/firmware/LICENSE.wireless-regdb"
     echo "  regulatory.db: wireless-regdb $REGDB_VER"

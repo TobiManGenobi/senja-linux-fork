@@ -14,6 +14,7 @@ cp "$W/vmlinuz" "$U/vmlinuz-$BUILD"
 cp "$W/drivers.sqfs" "$U/drivers-$BUILD.sqfs"
 {   echo "version $DISTRO_VERSION"
     echo "build $BUILD"
+    echo "epoch $(date -u +%s)"
     for k in kernel:vmlinuz-$BUILD drivers:drivers-$BUILD.sqfs; do
         f=${k#*:}; echo "${k%%:*} $f $(stat -c %s "$U/$f") $(sha256sum "$U/$f" | cut -d' ' -f1)"
     done
@@ -21,6 +22,7 @@ cp "$W/drivers.sqfs" "$U/drivers-$BUILD.sqfs"
 if [ -f "$SRC/.keys/spk.key" ]; then
     openssl pkeyutl -sign -inkey "$SRC/.keys/spk.key" -rawin -in "$U/manifest" -out "$U/manifest.sig"
 else
-    echo "PERINGATAN: .keys/spk.key tidak ada - manifest pembaruan tidak ditandatangani" >&2
+    echo "ERROR: .keys/spk.key tidak ada - manifest pembaruan tidak ditandatangani" >&2
+    exit 1
 fi
 cat "$U/manifest"

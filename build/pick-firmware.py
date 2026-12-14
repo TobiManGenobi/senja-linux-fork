@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 repo, tag, url, listfile, dest = sys.argv[1:6]
+commit = sys.argv[6] if len(sys.argv) > 6 else ""
 SKIP_PREFIX = ("nvidia/",       # GSP NVIDIA sangat besar; nouveau dipakai hanya untuk GPU lama
                "ath11k/QCN9074/", "ath11k/IPQ", "ath12k/QCN9274/", "ath12k/IPQ")   # chip access point
 
@@ -29,12 +30,15 @@ def git(*a, **kw):
 
 
 stamp = os.path.join(repo, ".senja-tag")
-if not (os.path.isdir(os.path.join(repo, ".git")) and open(stamp).read().strip() == tag
+want = commit or tag
+if not (os.path.isdir(os.path.join(repo, ".git")) and open(stamp).read().strip() == want
         if os.path.exists(stamp) else False):
     shutil.rmtree(repo, ignore_errors=True)
     subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", tag,
                     "--filter=blob:none", "--no-checkout", url, repo], check=True)
-    open(stamp, "w").write(tag + "\n")
+    if commit:
+        git("checkout", "-q", commit)
+    open(stamp, "w").write(want + "\n")
 
 files = set(git("ls-tree", "-r", "--name-only", "HEAD").split("\n")) - {""}
 git("sparse-checkout", "set", "--no-cone", "/WHENCE")
