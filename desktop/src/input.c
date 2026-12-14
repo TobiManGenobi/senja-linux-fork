@@ -26,6 +26,7 @@ typedef struct {
     int clicked;
     float scroll_acc;
     int pend_x, pend_y, got_x, got_y;
+    int discard_until_syn;
 } Dev;
 
 static Dev devs[MAXDEV];
@@ -245,6 +246,11 @@ int input_read(Event *out, int max)
             for (int k = 0; k < cnt; k++) {
                 struct input_event *e = &ev[k];
                 long t = e->input_event_sec * 1000L + e->input_event_usec / 1000;
+                /* sesudah SYN_DROPPED: buang sisa laporan parsial sampai SYN_REPORT berikutnya */
+                if (d->discard_until_syn) {
+                    if (e->type == EV_SYN && e->code == SYN_REPORT) d->discard_until_syn = 0;
+                    continue;
+                }
                 if (e->type == EV_KEY) {
                     if (d->kind & D_PAD) {
                         switch (e->code) {
@@ -290,6 +296,14 @@ int input_read(Event *out, int max)
                         if (e->code == ABS_X) { mx = (float)(e->value - d->minx) * (W - 1) / (d->maxx - d->minx); moved = 2; }
                         else if (e->code == ABS_Y) { my = (float)(e->value - d->miny) * (H - 1) / (d->maxy - d->miny); moved = 2; }
                     }
+                } else if (e->type == EV_SYN && e->code == SYN_DROPPED) {
+                    /* kernel membuang event di tengah laporan: status parsial tidak bisa
+                     * dipercaya, nulikan dan buang sampai SYN_REPORT. Status tombol tidak
+                     * ditanyakan ulang (EVIOCGKEY) — pekerjaan masa depan bila perlu. */
+                    rx = ry = moved = 0;
+                    d->touching = d->fingers = d->has_last = d->got_x = d->got_y = 0;
+                    d->scroll_acc = 0;
+                    d->discard_until_syn = 1;
                 } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
                     if (d->kind & D_PAD) pad_syn(d, out, &n, max, t);
                     if (moved) {

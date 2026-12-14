@@ -5,8 +5,10 @@
 # difftest.c dengan gfx.c dan dengan pustaka Rust, lalu membandingkan keluarannya.
 set -eu
 N=${1:-300} STEPS=${2:-300}
+[ "$N" -ge 1 ] 2>/dev/null || { echo "JUMLAH_SEED harus >= 1" >&2; exit 1; }
 R=/work/hosttools/rust RT=x86_64-unknown-linux-musl CC=/work/tc/bin/x86_64-linux-musl-gcc
-D=/tmp/gfxdiff T=/src/tools-rs/senja-gfx
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+T=/src/tools-rs/senja-gfx
 mkdir -p $D/unwind
 cp "$("$R/bin/rustc" --print sysroot)/lib/rustlib/$RT/lib/self-contained/libunwind.a" $D/unwind/
 (cd /src/tools-rs && PATH=$R/bin:$PATH CARGO_HOME=/work/cargo CARGO_TARGET_DIR=$D/target \

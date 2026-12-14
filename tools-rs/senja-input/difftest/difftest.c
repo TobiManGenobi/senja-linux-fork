@@ -262,6 +262,7 @@ static void gen(FDev *d)
 
 int main(int argc, char **argv)
 {
+    if (argc < 2) { fprintf(stderr, "pakai: difftest SEED [LANGKAH]\n"); return 2; }
     setvbuf(stdout, NULL, _IONBF, 0);
     rs = 0x9E3779B97F4A7C15ull ^ (uint64_t)atoi(argv[1]) * 0x100000001B3ull;
     int rounds = argc > 2 ? atoi(argv[2]) : 300;

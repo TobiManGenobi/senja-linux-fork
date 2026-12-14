@@ -9,6 +9,7 @@
 #include <termios.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <poll.h>
 
 typedef TCell Cell;
 
@@ -58,10 +59,15 @@ static const Cell *line_at(Term *t, int ay, int *lw)
 
 static void tty_write(Term *t, const char *s, int n)
 {
+    int wait = 0;
     while (n > 0) {
         ssize_t w = write(t->fd, s, n);
-        if (w < 0) { if (errno == EINTR) continue; if (errno == EAGAIN) { usleep(1000); continue; } return; }
-        s += w; n -= w;
+        if (w > 0) { wait = 0; s += w; n -= w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && errno != EAGAIN) return;
+        if (++wait > 100) return;
+        struct pollfd p = { t->fd, POLLOUT, 0 };
+        if (poll(&p, 1, 5) < 0 && errno == EINTR) wait--;
     }
 }
 static void tty_puts(Term *t, const char *s) { tty_write(t, s, (int)strlen(s)); }
@@ -207,12 +213,25 @@ static void paste(Term *t)
 {
     if (!g_clipboard) return;
     int bracket = ts(t).bracket;
-    if (bracket) tty_puts(t, "\033[200~");
-    for (const char *p = g_clipboard; *p; p++) {
-        char c = *p == '\n' ? '\r' : *p;
-        tty_write(t, &c, 1);
+    size_t len = strlen(g_clipboard);
+    char *buf = malloc(len + 1);
+    if (!buf) return;
+    int n = 0;
+    if (bracket) {
+        memcpy(buf, g_clipboard, len);   /* verbatim, termasuk newline */
+        n = (int)len;
+    } else {
+        /* newline dan karakter kontrol (selain tab) dibuang: tempel tak bisa
+         * menjalankan baris sendiri atau menyuntikkan escape; Enter ditekan sadar */
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)g_clipboard[i];
+            if (c == '\t' || (c >= 0x20 && c != 0x7f)) buf[n++] = (char)c;
+        }
     }
+    if (bracket) tty_puts(t, "\033[200~");
+    tty_write(t, buf, n);
     if (bracket) tty_puts(t, "\033[201~");
+    free(buf);
     tc_set_view(t->c, 0);
 }
 

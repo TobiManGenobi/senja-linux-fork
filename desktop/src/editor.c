@@ -69,6 +69,8 @@ typedef struct {
     int lang, use_tabs;
     Snap undo[UNDO_MAX], redo[UNDO_MAX];
     int nundo, nredo, last_op;
+    long last_undo_t;
+    int last_undo_line;
     InputBar bar;
     char status[200];
     long status_t;
@@ -78,36 +80,41 @@ typedef struct {
 } Ed;
 
 /* --------------------------------------------------------------- buffer */
-static void line_reserve(Line *l, int n)
+static void set_status(Ed *d, const char *msg);
+
+static int line_reserve(Line *l, int n)
 {
-    if (n + 1 <= l->cap) return;
+    if (n + 1 <= l->cap) return 1;
     int c = MAX(l->cap * 2, n + 16);
     char *s = realloc(l->s, c);
-    if (!s) abort();
+    if (!s) return 0;
     l->s = s;
     l->cap = c;
+    return 1;
 }
 
-static void line_set(Line *l, const char *s, int n)
+static int line_set(Line *l, const char *s, int n)
 {
-    line_reserve(l, n);
+    if (!line_reserve(l, n)) return 0;
     memcpy(l->s, s, n);
     l->len = n;
     l->s[n] = 0;
+    return 1;
 }
 
-static void lines_insert(Ed *d, int at, int count)
+static int lines_insert(Ed *d, int at, int count)
 {
     if (d->n + count > d->cap) {
         int c = MAX(d->cap * 2, d->n + count + 64);
         Line *nl = realloc(d->ln, sizeof(Line) * c);
-        if (!nl) abort();
+        if (!nl) return 0;
         d->ln = nl;
         d->cap = c;
     }
     memmove(&d->ln[at + count], &d->ln[at], sizeof(Line) * (d->n - at));
     for (int i = 0; i < count; i++) { d->ln[at + i] = (Line){ 0 }; line_set(&d->ln[at + i], "", 0); }
     d->n += count;
+    return 1;
 }
 
 static void lines_delete(Ed *d, int at, int count)
@@ -115,7 +122,7 @@ static void lines_delete(Ed *d, int at, int count)
     for (int i = 0; i < count; i++) free(d->ln[at + i].s);
     memmove(&d->ln[at], &d->ln[at + count], sizeof(Line) * (d->n - at - count));
     d->n -= count;
-    if (d->n == 0) lines_insert(d, 0, 1);
+    if (d->n == 0 && !lines_insert(d, 0, 1)) set_status(d, "Memori habis");
 }
 
 static void set_text(Ed *d, const char *t)
@@ -128,11 +135,12 @@ static void set_text(Ed *d, const char *t)
         int len = nl ? (int)(nl - p) : (int)strlen(p);
         int l2 = len;
         if (l2 > 0 && p[l2 - 1] == '\r') l2--;
-        lines_insert(d, d->n, 1);
-        line_set(&d->ln[d->n - 1], p, l2);
+        if (!lines_insert(d, d->n, 1)) { set_status(d, "Memori habis"); break; }
+        if (!line_set(&d->ln[d->n - 1], p, l2)) { set_status(d, "Memori habis"); break; }
         if (!nl) break;
         p = nl + 1;
     }
+    if (d->n == 0 && !lines_insert(d, 0, 1)) { /* coba sekali lagi; gagal pun kosong, dijaga di restore/gambar */ }
 }
 
 static char *get_text(Ed *d, size_t *outlen)
@@ -196,9 +204,21 @@ static void push_snap(Snap *arr, int *n, Snap s)
 static void undo_point(Ed *d, int op)
 {
     if (op == 1 && d->last_op == 1) return;     /* ketikan beruntun digabung */
+    if (op == 3 && d->last_op == 3 && d->nundo > 0 && d->last_undo_t > 0 && now_ms() - d->last_undo_t < 500 && d->cy == d->last_undo_line) {
+        /* hapusan beruntun pada baris sama digabung: snapshot teratas adalah keadaan sebelum rentetan */
+        d->last_op = op;
+        d->last_undo_t = now_ms();
+        for (int i = 0; i < d->nredo; i++) snap_free(&d->redo[i]);
+        d->nredo = 0;
+        return;
+    }
+    char *txt = get_text(d, NULL);
+    if (!txt) { set_status(d, "Memori habis"); return; }
     d->last_op = op;
-    Snap s = { get_text(d, NULL), d->cx, d->cy };
+    Snap s = { txt, d->cx, d->cy };
     push_snap(d->undo, &d->nundo, s);
+    d->last_undo_t = now_ms();
+    d->last_undo_line = d->cy;
     for (int i = 0; i < d->nredo; i++) snap_free(&d->redo[i]);
     d->nredo = 0;
 }
@@ -206,16 +226,18 @@ static void undo_point(Ed *d, int op)
 static void restore(Ed *d, Snap *from, int *nfrom, Snap *to, int *nto)
 {
     if (!*nfrom) return;
-    Snap cur = { get_text(d, NULL), d->cx, d->cy };
-    push_snap(to, nto, cur);
+    char *txt = get_text(d, NULL);
+    if (txt) push_snap(to, nto, (Snap){ txt, d->cx, d->cy });
+    else set_status(d, "Memori habis");
     Snap s = from[--(*nfrom)];
-    set_text(d, s.text);
-    d->cy = CLAMP(s.cy, 0, d->n - 1);
-    d->cx = CLAMP(s.cx, 0, d->ln[d->cy].len);
+    if (s.text) set_text(d, s.text);
+    d->cy = d->n ? CLAMP(s.cy, 0, d->n - 1) : 0;
+    d->cx = d->n ? CLAMP(s.cx, 0, d->ln[d->cy].len) : 0;
     snap_free(&s);
     d->sel = 0;
     d->modified = 1;
     d->last_op = 0;
+    d->last_undo_t = 0;
 }
 
 /* --------------------------------------------------------------- seleksi */
@@ -254,8 +276,9 @@ static void delete_sel(Ed *d)
     Line *a = &d->ln[y0], *b = &d->ln[y1];
     int tail = b->len - x1;
     char *keep = malloc(tail + 1);
+    if (!keep) { set_status(d, "Memori habis"); return; }
     memcpy(keep, b->s + x1, tail);
-    line_reserve(a, x0 + tail);
+    if (!line_reserve(a, x0 + tail)) { free(keep); set_status(d, "Memori habis"); return; }
     memcpy(a->s + x0, keep, tail);
     a->len = x0 + tail;
     a->s[a->len] = 0;
@@ -273,16 +296,16 @@ static void insert_text(Ed *d, const char *t, int n)
         const char *nl = memchr(t + i, '\n', n - i);
         int seg = nl ? (int)(nl - (t + i)) : n - i;
         Line *l = &d->ln[d->cy];
-        line_reserve(l, l->len + seg);
+        if (!line_reserve(l, l->len + seg)) { set_status(d, "Memori habis"); return; }
         memmove(l->s + d->cx + seg, l->s + d->cx, l->len - d->cx + 1);
         memcpy(l->s + d->cx, t + i, seg);
         l->len += seg;
         d->cx += seg;
         i += seg;
         if (nl) {
-            lines_insert(d, d->cy + 1, 1);
+            if (!lines_insert(d, d->cy + 1, 1)) { set_status(d, "Memori habis"); return; }
             Line *cur = &d->ln[d->cy], *nx = &d->ln[d->cy + 1];
-            line_set(nx, cur->s + d->cx, cur->len - d->cx);
+            if (!line_set(nx, cur->s + d->cx, cur->len - d->cx)) set_status(d, "Memori habis");
             cur->len = d->cx;
             cur->s[cur->len] = 0;
             d->cy++;
@@ -450,6 +473,69 @@ static int highlight(const Lang *L, int lang, const char *s, int n, u8 *cls, int
     return st;
 }
 
+/* pindai status multi-baris satu baris tanpa array kelas/pencarian kata kunci;
+ * meniru status kembalian highlight() (1 komentar blok, 2/3 string tiga kutip, pagar kode Markdown) */
+static int scan_state(const Lang *L, int lang, const char *s, int n, int st)
+{
+    if (lang == L_MD) {
+        if (n && s[0] == '#') return 0;
+        if (n > 2 && !strncmp(s, "```", 3)) return !st;
+        return st;
+    }
+    int i = 0;
+    if (L->preproc && !st) {                    /* baris preprocessor: lompat seperti highlight() */
+        int k = 0;
+        while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+        if (k < n && s[k] == '#') {
+            int j = k;
+            while (j < n && !(s[j] == '/' && j + 1 < n && (s[j + 1] == '/' || s[j + 1] == '*'))) j++;
+            i = j;
+        }
+    }
+    while (i < n) {
+        if (st == 1) {
+            const char *q = L->bc1;
+            int bl = q ? (int)strlen(q) : 0, e = -1;
+            if (bl)
+                for (int j = i; j + bl <= n; j++)
+                    if (!strncmp(s + j, q, bl)) { e = j + bl; break; }
+            i = e < 0 ? n : e;
+            if (e >= 0) st = 0;
+            continue;
+        }
+        if (st == 2 || st == 3) {
+            const char *q = st == 2 ? "\"\"\"" : "'''";
+            int e = -1;
+            for (int j = i; j + 3 <= n; j++)
+                if (!strncmp(s + j, q, 3)) { e = j + 3; break; }
+            i = e < 0 ? n : e;
+            if (e >= 0) st = 0;
+            continue;
+        }
+        if (L->bc0 && i + (int)strlen(L->bc0) <= n && !strncmp(s + i, L->bc0, strlen(L->bc0))) { st = 1; i += (int)strlen(L->bc0); continue; }
+        if (L->lc && i + (int)strlen(L->lc) <= n && !strncmp(s + i, L->lc, strlen(L->lc))) {
+            if (lang == L_SH && i > 0 && s[i - 1] != ' ' && s[i - 1] != '\t') { i++; continue; }
+            break;                              /* sisa baris adalah komentar sebaris */
+        }
+        if (L->triple && i + 3 <= n && (!strncmp(s + i, "\"\"\"", 3) || !strncmp(s + i, "'''", 3))) {
+            st = s[i] == '"' ? 2 : 3;
+            i += 3;
+            continue;
+        }
+        char c = s[i];
+        if (c == '"' || c == '\'' || (c == '`' && L->backtick)) {
+            int j = i + 1;
+            while (j < n && s[j] != c) { if (s[j] == '\\') j++; j++; }
+            int end = MIN(j + 1, n);
+            if (lang == L_RS && c == '\'' && end - i > 4) { i++; continue; }   /* lifetime 'a */
+            i = end;
+            continue;
+        }
+        i++;
+    }
+    return st;
+}
+
 static void ed_draw(Window *w)
 {
     Ed *d = w->data;
@@ -475,14 +561,14 @@ static void ed_draw(Window *w)
     int hs = has_sel(d);
     if (hs) sel_range(d, &sx0, &sy0, &sx1, &sy1);
 
-    /* status komentar blok di baris teratas */
+    /* status komentar blok di baris teratas: pindai ringan tanpa pewarnaan baris tak tampil */
     int st = 0;
     static u8 *cls;
     static int clscap;
+    static u8 cls_fallback[128 * 1024];   /* cadangan bila realloc kelas gagal (visual saja) */
     for (int y = 0; y < d->top && y < d->n; y++) {
         Line *l = &d->ln[y];
-        if (l->len + 1 > clscap) { clscap = l->len + 256; cls = realloc(cls, clscap); }
-        st = highlight(L, d->lang, l->s, l->len, cls, st);
+        st = scan_state(L, d->lang, l->s, l->len, st);
     }
     Rect textclip = { d->gutter, y0, s->w - d->gutter, s->h - y0 - SC(26) };
     for (int r = 0; r < rows; r++) {
@@ -490,8 +576,15 @@ static void ed_draw(Window *w)
         if (y >= d->n) break;
         Line *l = &d->ln[y];
         int py = y0 + r * d->chh;
-        if (l->len + 1 > clscap) { clscap = l->len + 256; cls = realloc(cls, clscap); }
-        st = highlight(L, d->lang, l->s, l->len, cls, st);
+        u8 *cbuf = cls;
+        int ccap = clscap;
+        if (l->len + 1 > clscap) {
+            u8 *nb = realloc(cls, (size_t)l->len + 256);   /* temp: buffer lama tetap aman bila gagal */
+            if (nb) { cls = nb; clscap = l->len + 256; cbuf = cls; ccap = clscap; }
+            else if (!cls) { cbuf = cls_fallback; ccap = (int)sizeof cls_fallback; }
+            /* gagal dengan buffer lama: cbuf/ccap tetap milik buffer lama, sorot dijepit di bawah */
+        }
+        st = highlight(L, d->lang, l->s, MIN(l->len, ccap), cbuf, st);
         if (y == d->cy && !hs) fill_rect(s, 0, py, s->w, d->chh, HEX(E_CURLINE));
         snprintf(num, sizeof num, "%d", y + 1);
         int nw = text_width(FONT_MONO, d->fs - S, num);
@@ -505,8 +598,11 @@ static void ed_draw(Window *w)
             int px = d->gutter + SC(6) + (col - d->left) * d->cw;
             if (hs && ((y > sy0 || (y == sy0 && i >= sx0)) && (y < sy1 || (y == sy1 && i < sx1))))
                 fill_rect(s, px, py, (ncol - col) * d->cw, d->chh, HEX(E_SEL));
-            if (cp > 32 && px > -d->cw && px < s->w)
-                glyph_draw(s, cls[i] == C_KW ? FONT_MONO_BOLD : FONT_MONO, d->fs, px, py + d->asc, cp, HEX(SYN[cls[i]]));
+            if (cp > 32 && px > -d->cw && px < s->w) {
+                u8 cc = (cbuf && i < ccap) ? cbuf[i] : C_NORM;   /* di luar panjang sorot: kelas normal */
+                if (cc > C_FUNC) cc = C_NORM;
+                glyph_draw(s, cc == C_KW ? FONT_MONO_BOLD : FONT_MONO, d->fs, px, py + d->asc, cp, HEX(SYN[cc]));
+            }
             col = ncol;
             i += len;
         }
@@ -527,7 +623,7 @@ static void ed_draw(Window *w)
     fill_rect(s, 0, sy, s->w, sh, HEX(0x24242E));
     fill_rect(s, 0, sy, s->w, 1, ARGB(80, 0, 0, 0));
     char buf[200];
-    snprintf(buf, sizeof buf, "Baris %d, Kol %d", d->cy + 1, disp_col(&d->ln[d->cy], d->cx) + 1);
+    snprintf(buf, sizeof buf, "Baris %d, Kol %d", d->cy + 1, (d->n ? disp_col(&d->ln[CLAMP(d->cy, 0, d->n - 1)], d->cx) : 0) + 1);
     text_draw_mid(s, FONT_UI, SC(12), SC(12), sy, sh, buf, HEX(0xB8B8CC));
     snprintf(buf, sizeof buf, "%s     %s     UTF-8     F5: Jalankan", L->name, d->use_tabs ? "Tab" : "Spasi: 4");
     int bw = text_width(FONT_UI, SC(12), buf);
@@ -562,6 +658,8 @@ static int detect_lang(const char *path)
 static int load(Window *w, const char *path)
 {
     Ed *d = w->data;
+    struct stat st;
+    if (stat(path, &st) == 0 && !S_ISREG(st.st_mode)) { set_status(d, "Hanya berkas biasa"); return -1; }
     FILE *f = fopen(path, "rb");
     if (!f) {
         /* berkas baru */
@@ -595,6 +693,8 @@ static int save(Window *w)
 {
     Ed *d = w->data;
     if (!d->path[0]) return -1;
+    struct stat st;
+    if (stat(d->path, &st) == 0 && !S_ISREG(st.st_mode)) { set_status(d, "Hanya berkas biasa"); return -1; }
     size_t len;
     char *t = get_text(d, &len);
     if (!t) return -1;
@@ -697,7 +797,7 @@ static void indent_lines(Ed *d, int dir)
         if (dir > 0) {
             const char *ins = d->use_tabs ? "\t" : "    ";
             int n = (int)strlen(ins);
-            line_reserve(l, l->len + n);
+            if (!line_reserve(l, l->len + n)) { set_status(d, "Memori habis"); continue; }
             memmove(l->s + n, l->s, l->len + 1);
             memcpy(l->s, ins, n);
             l->len += n;
@@ -738,7 +838,7 @@ static void toggle_comment(Ed *d)
             l->len -= n;
             if (y == d->cy && d->cx > k) d->cx = MAX(d->cx - n, k);
         } else {
-            line_reserve(l, l->len + cl + 1);
+            if (!line_reserve(l, l->len + cl + 1)) { set_status(d, "Memori habis"); continue; }
             memmove(l->s + k + cl + 1, l->s + k, l->len - k + 1);
             memcpy(l->s + k, lc, cl);
             l->s[k + cl] = ' ';
@@ -842,8 +942,8 @@ static void ed_action(Window *w, int act)
     case 1021: {
         undo_point(d, 2);
         Line *l = &d->ln[d->cy];
-        lines_insert(d, d->cy + 1, 1);
-        line_set(&d->ln[d->cy + 1], d->ln[d->cy].s, d->ln[d->cy].len);
+        if (!lines_insert(d, d->cy + 1, 1)) { set_status(d, "Memori habis"); break; }
+        if (!line_set(&d->ln[d->cy + 1], d->ln[d->cy].s, d->ln[d->cy].len)) set_status(d, "Memori habis");
         (void)l;
         d->cy++;
         d->modified = 1;
@@ -978,13 +1078,15 @@ static void ed_key(Window *w, Event *e)
         } else if (d->cy > 0) {
             Line *p = &d->ln[d->cy - 1];
             int pl = p->len;
-            line_reserve(p, p->len + l->len);
-            memcpy(p->s + p->len, l->s, l->len + 1);
-            p->len += l->len;
-            lines_delete(d, d->cy, 1);
-            d->cy--;
-            d->cx = pl;
-            d->modified = 1;
+            if (!line_reserve(p, p->len + l->len)) set_status(d, "Memori habis");
+            else {
+                memcpy(p->s + p->len, l->s, l->len + 1);
+                p->len += l->len;
+                lines_delete(d, d->cy, 1);
+                d->cy--;
+                d->cx = pl;
+                d->modified = 1;
+            }
         }
         d->want = -1;
         break;
@@ -998,11 +1100,13 @@ static void ed_key(Window *w, Event *e)
             d->modified = 1;
         } else if (d->cy < d->n - 1) {
             Line *nx = &d->ln[d->cy + 1];
-            line_reserve(l, l->len + nx->len);
-            memcpy(l->s + l->len, nx->s, nx->len + 1);
-            l->len += nx->len;
-            lines_delete(d, d->cy + 1, 1);
-            d->modified = 1;
+            if (!line_reserve(l, l->len + nx->len)) set_status(d, "Memori habis");
+            else {
+                memcpy(l->s + l->len, nx->s, nx->len + 1);
+                l->len += nx->len;
+                lines_delete(d, d->cy + 1, 1);
+                d->modified = 1;
+            }
         }
         break;
     case KEY_ENTER: case KEY_KPENTER: {

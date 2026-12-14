@@ -67,6 +67,10 @@ static pid_t xw_pid, xw_zombie;
 static long xw_next_check;
 static int xw_from_x;                       /* clipboard Senja sedang diisi dari aplikasi X */
 static unsigned long xw_clip_hash = 1;      /* isi clipboard terakhir yang sudah sinkron dengan X */
+static char *xw_incr_buf;                   /* akumulator transfer clipboard INCR dari aplikasi X */
+static size_t xw_incr_len, xw_incr_cap;
+static size_t xw_incr_off;                    /* offset baca properti INCR sekarang (byte) */
+static int xw_incr_active, xw_incr_eof;     /* eof: chunk kosong sudah diterima, tinggal tunggu properti dihapus pemilik */
 
 static unsigned long clip_hash(void)
 {
@@ -462,6 +466,88 @@ static void xw_sel_request(xcb_selection_request_event_t *e)
     xcb_send_event(XC, 0, e->requestor, XCB_EVENT_MASK_NO_EVENT, (const char *)&n);
 }
 
+/* tambah satu chunk INCR ke akumulator; batalkan transfer bila > 64 MiB */
+static void xw_incr_append(const void *data, size_t n)
+{
+    if (!n) return;
+    if (xw_incr_len + n > (size_t)64 * 1024 * 1024) {
+        free(xw_incr_buf);
+        xw_incr_buf = NULL;
+        xw_incr_len = xw_incr_cap = xw_incr_off = 0;
+        xw_incr_active = 0;
+        XDBG("clipboard INCR melebihi 64 MiB, transfer dibatalkan\n");
+        return;
+    }
+    if (xw_incr_len + n > xw_incr_cap) {
+        size_t cap = xw_incr_cap ? xw_incr_cap : 65536;
+        while (cap < xw_incr_len + n) cap *= 2;
+        char *b = realloc(xw_incr_buf, cap);
+        if (!b) {
+            free(xw_incr_buf);
+            xw_incr_buf = NULL;
+            xw_incr_len = xw_incr_cap = xw_incr_off = 0;
+            xw_incr_active = 0;
+            XDBG("clipboard INCR: gagal alokasi, transfer dibatalkan\n");
+            return;
+        }
+        xw_incr_buf = b;
+        xw_incr_cap = cap;
+    }
+    memcpy(xw_incr_buf + xw_incr_len, data, n);
+    xw_incr_len += n;
+}
+
+/* Ambil potongan INCR yang tersedia: baca dengan delete=0 dan offset maju
+ * (satuan offset adalah 4 byte; dibulatkan ke atas agar sisa <4 byte di
+ * potongan terakhir tidak terbaca ulang), sehingga potongan >4 MiB utuh
+ * terbaca. Potongan yang selesai dibaca dihapus sekali dengan delete=1
+ * agar pemilik mengirim potongan berikutnya. Selesai saat properti NONE
+ * setelah eof, atau NONE pada drain dari PropertyNotify DELETE padahal
+ * sudah ada isi (pemilik menghapus properti tanpa chunk kosong). */
+static void xw_incr_drain(int from_delete)
+{
+    while (xw_incr_active) {
+        xcb_get_property_reply_t *r = xcb_get_property_reply(XC,
+            xcb_get_property(XC, 0, XCHECK, A[A_SENJA_SEL], XCB_ATOM_ANY,
+                             (uint32_t)((xw_incr_off + 3) / 4), 1 << 20), NULL);
+        if (!r) break;
+        int n = xcb_get_property_value_length(r);
+        int done = (r->type == XCB_ATOM_NONE);
+        int incr = (r->type == A[A_INCR]);
+        if (n > 0 && !done && !incr) {
+            xw_incr_append(xcb_get_property_value(r), n);
+            if (xw_incr_active) xw_incr_off += (size_t)n;
+        }
+        free(r);
+        if (!xw_incr_active) break;                      /* akumulator dibatalkan (batas/OOM; offset ikut ter-reset) */
+        if (done) {
+            if (xw_incr_eof || (from_delete && xw_incr_len > 0)) {
+                xw_from_x = 1;
+                clipboard_set(xw_incr_buf ? xw_incr_buf : "", (int)xw_incr_len);
+                xw_from_x = 0;
+                xw_clip_hash = clip_hash();
+                free(xw_incr_buf);
+                xw_incr_buf = NULL;
+                xw_incr_len = xw_incr_cap = xw_incr_off = 0;
+                xw_incr_active = 0;
+                xw_incr_eof = 0;
+            }
+            break;                                       /* NONE: selesai di atas, atau belum ada potongan, tunggu */
+        }
+        if (incr) break;                                 /* penanda INCR: tunggu potongan pertama */
+        if (n == 0) {
+            /* potongan ini sudah terambil semua (atau chunk kosong dari pemilik) */
+            xw_incr_eof = 1;
+            xcb_get_property_reply_t *d = xcb_get_property_reply(XC,
+                xcb_get_property(XC, 1, XCHECK, A[A_SENJA_SEL], XCB_ATOM_ANY, 0, 0), NULL);
+            if (d) free(d);
+            xw_incr_off = 0;                             /* potongan berikutnya mulai dari awal lagi */
+            break;
+        }
+        /* n > 0: lanjutkan membaca sisa potongan besar ini */
+    }
+}
+
 /* aplikasi X menyalin: ambil teksnya untuk clipboard Senja */
 static void xw_sel_notify(xcb_selection_notify_event_t *e)
 {
@@ -469,7 +555,18 @@ static void xw_sel_notify(xcb_selection_notify_event_t *e)
     xcb_get_property_reply_t *r = xcb_get_property_reply(XC,
         xcb_get_property(XC, 1, XCHECK, e->property, XCB_ATOM_ANY, 0, 1 << 20), NULL);
     if (!r) return;
-    if (r->type != A[A_INCR] && xcb_get_property_value_length(r) > 0) {
+    if (r->type == A[A_INCR]) {
+        /* nilai penanda INCR (petunjuk ukuran) tidak ikut disalin; baca itu menghapus penandanya */
+        free(xw_incr_buf);
+        xw_incr_buf = NULL;
+        xw_incr_len = xw_incr_cap = xw_incr_off = 0;
+        xw_incr_active = 1;
+        xw_incr_eof = 0;
+        free(r);
+        xw_incr_drain(0);
+        return;
+    }
+    if (xcb_get_property_value_length(r) > 0) {
         xw_from_x = 1;
         clipboard_set(xcb_get_property_value(r), xcb_get_property_value_length(r));
         xw_from_x = 0;
@@ -561,6 +658,11 @@ static void xw_event(xcb_generic_event_t *ev)
     }
     case XCB_PROPERTY_NOTIFY: {
         xcb_property_notify_event_t *e = (void *)ev;
+        if (e->window == XCHECK && e->atom == A[A_SENJA_SEL] &&
+            (e->state == XCB_PROPERTY_NEW_VALUE || e->state == XCB_PROPERTY_DELETE)) {
+            if (xw_incr_active) xw_incr_drain(e->state == XCB_PROPERTY_DELETE);
+            break;
+        }
         XWin *xw = xw_find(e->window);
         if (!xw) break;
         if (e->atom == XCB_ATOM_WM_NAME || e->atom == A[A_NET_WM_NAME]) { xw_read_title(xw); xw_apply_title(xw); }
@@ -647,6 +749,10 @@ static void xw_wm_start(void)
     XCHECK = xcb_generate_id(XC);
     xcb_create_window(XC, XCB_COPY_FROM_PARENT, XCHECK, XROOT, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
                       XCB_COPY_FROM_PARENT, 0, NULL);
+    {   /* terima PropertyNotify di XCHECK (chunk clipboard INCR) */
+        u32 cmask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+        xcb_change_window_attributes(XC, XCHECK, XCB_CW_EVENT_MASK, &cmask);
+    }
     xw_set_atoms(XROOT, A[A_NET_SUPPORTING_WM_CHECK], XCB_ATOM_WINDOW, &XCHECK, 1);
     xw_set_atoms(XCHECK, A[A_NET_SUPPORTING_WM_CHECK], XCB_ATOM_WINDOW, &XCHECK, 1);
     xcb_change_property(XC, XCB_PROP_MODE_REPLACE, XCHECK, A[A_NET_WM_NAME], A[A_UTF8_STRING], 8, 5, "Senja");
@@ -710,10 +816,17 @@ static void xw_teardown(void)
     if (xw_csrc) { wl_event_source_remove(xw_csrc); xw_csrc = NULL; }
     if (xw_dsrc) { wl_event_source_remove(xw_dsrc); xw_dsrc = NULL; }
     if (XC) { xcb_disconnect(XC); XC = NULL; }
+    wl_list_remove(&xwl_destroy_l.link);   /* lepas dari daftar klien lama: restart tak menautkannya dua kali */
+    wl_list_init(&xwl_destroy_l.link);
     if (xw_wmfd >= 0) { close(xw_wmfd); xw_wmfd = -1; }
     if (xw_dispfd >= 0) { close(xw_dispfd); xw_dispfd = -1; }
     xw_active = 0;
     xw_clip_hash = 1;
+    free(xw_incr_buf);
+    xw_incr_buf = NULL;
+    xw_incr_len = xw_incr_cap = xw_incr_off = 0;
+    xw_incr_active = 0;
+    xw_incr_eof = 0;
     xfixes_ev = -1;
     XWL = NULL;
     if (xw_pid > 0) { xw_zombie = xw_pid; xw_pid = 0; }
@@ -825,10 +938,14 @@ static int xw_bind(const char *path, int abstract)
         snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
         len = sizeof a;
     }
-    if (bind(fd, (struct sockaddr *)&a, len) < 0 || (!abstract && chmod(path, 0777) < 0) || listen(fd, 16) < 0) {
-        close(fd);
-        return -1;
+    if (bind(fd, (struct sockaddr *)&a, len) < 0) { close(fd); return -1; }
+    if (!abstract) {
+        /* socket berkas: hanya pengguna senja (dan root) yang boleh tersambung */
+        struct passwd *pw = getpwnam("senja");
+        if ((pw && (chown(path, pw->pw_uid, pw->pw_gid) < 0 || chmod(path, 0770) < 0)) ||
+            (!pw && chmod(path, 0700) < 0)) { close(fd); return -1; }
     }
+    if (listen(fd, 16) < 0) { close(fd); return -1; }
     return fd;
 }
 
@@ -836,6 +953,11 @@ static int xw_bind(const char *path, int abstract)
 static void xw_setup(void)
 {
     if (xw_disp >= 0 || access(XWAYLAND_BIN, X_OK)) return;
+    free(xw_incr_buf);
+    xw_incr_buf = NULL;
+    xw_incr_len = xw_incr_cap = xw_incr_off = 0;
+    xw_incr_active = 0;
+    xw_incr_eof = 0;
     xw_debug = access("/tmp/xwm-debug", F_OK) == 0;
     mkdir("/tmp/.X11-unix", 01777);
     chmod("/tmp/.X11-unix", 01777);
@@ -881,7 +1003,12 @@ static void xw_tick(void)
         return;
     }
     if (!XC) return;
-    if (xcb_connection_has_error(XC)) return;
+    if (xcb_connection_has_error(XC)) {
+        fprintf(stderr, "sde: koneksi WM ke Xwayland error; mulai ulang\n");
+        xw_teardown();
+        xw_listen_arm(1);
+        return;
+    }
     /* posisi jendela kelolaan mengikuti bingkai Senja (penting untuk letak menu X) */
     for (XWin *xw = xwins; xw; xw = xw->next) {
         XSurf *x = xw->xs;

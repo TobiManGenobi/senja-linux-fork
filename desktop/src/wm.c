@@ -25,6 +25,8 @@ static Surface scene, wall;
 #define MAXWIN 64
 static Window *wins[MAXWIN];
 static int nwin, next_id = 1;
+static int menus_built;             /* menus[] masih sesuai keadaan jendela sekarang */
+void wm_menus_changed(void) { menus_built = 0; }
 /* daerah layar yang harus digambar ulang: daftar kotak kecil (bukan satu kotak pembungkus),
  * agar mis. kursor di bawah dan jam di atas tidak memaksa seluruh layar digambar ulang */
 #define DMG_MAX 8
@@ -91,6 +93,7 @@ void wm_window_dirty(Window *w) { w->dirty = 1; if (!w->minimized) wm_damage(fra
 void wm_set_title(Window *w, const char *t)
 {
     if (strcmp(w->title, t)) {
+        menus_built = 0;
         snprintf(w->title, sizeof w->title, "%s", t);
         wm_damage((Rect){ w->x, w->y, w->w, MAX(WTB(w), 1) });
         wm_damage((Rect){ 0, 0, SCR_W, MB_H });
@@ -153,6 +156,7 @@ void spawn_detached(const char *cmd)
 /* ------------------------------------------------------------ tema & config */
 void wm_apply_theme(void)
 {
+    menus_built = 0;
     if (CFG.dark) {
         T = (Theme){ .dark = 1, .accent = HEX(0x0A84FF), .text = HEX(0xF2F2F7), .text2 = HEX(0x98989F),
                      .bg = HEX(0x1E1E20), .bg2 = HEX(0x2A2A2D), .sep = ARGB(40, 255, 255, 255),
@@ -247,10 +251,11 @@ Window *wm_open(const AppClass *app, int cw, int ch)
     w->x = CLAMP((SCR_W - w->w) / 2 + (k - 2) * SC(28), 0, MAX(SCR_W - w->w, 0));
     w->y = CLAMP(wa.y + (wa.h - w->h) / 3 + (k - 2) * SC(24), MB_H, MAX(wa.y + wa.h - w->h, MB_H));
     snprintf(w->title, sizeof w->title, "%s", app->name);
-    surf_alloc(&w->surf, w->w, w->h - TB_H);
+    if (surf_alloc(&w->surf, w->w, w->h - TB_H)) { free(w); return NULL; }
     w->dirty = 1;
     w->anim_open = 1;
     wins[nwin++] = w;
+    menus_built = 0;
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
     return w;
@@ -269,9 +274,10 @@ Window *wm_open_bare(const AppClass *app, int x, int y, int fw, int fh, int popu
     w->min_w = SC(120);
     w->min_h = SC(60);
     snprintf(w->title, sizeof w->title, "%s", app->name);
-    surf_alloc(&w->surf, w->w, w->h);
+    if (surf_alloc(&w->surf, w->w, w->h)) { free(w); return NULL; }
     w->dirty = 1;
     wins[nwin++] = w;
+    menus_built = 0;
     wm_damage(shadow_rect(w));
     return w;
 }
@@ -283,7 +289,11 @@ void wm_set_frame(Window *w, int x, int y, int fw, int fh)
     wm_damage(shadow_rect(w));
     int resized = fw != w->w || fh != w->h;
     w->x = x; w->y = y; w->w = fw; w->h = fh;
-    if (resized) surf_alloc(&w->surf, w->w, MAX(w->h - WTB(w), 1));
+    if (resized && surf_alloc(&w->surf, w->w, MAX(w->h - WTB(w), 1))) {
+        /* alokasi gagal: surf.px bisa NULL; gambar aplikasi dilewati sampai berhasil lagi */
+        w->dirty = 1;
+        return;
+    }
     w->dirty = 1;
     wm_damage(shadow_rect(w));
 }
@@ -297,6 +307,7 @@ void wm_raise(Window *w)
     if (idx < 0 || idx == nwin - 1) return;
     memmove(&wins[idx], &wins[idx + 1], (nwin - idx - 1) * sizeof *wins);
     wins[nwin - 1] = w;
+    menus_built = 0;
     wm_damage(shadow_rect(w));
 }
 
@@ -312,6 +323,7 @@ void wm_focus(Window *w)
     }
     memmove(&wins[idx], &wins[idx + 1], (nwin - idx - 1) * sizeof *wins);
     wins[nwin - 1] = w;
+    menus_built = 0;
     if (prev && prev != w) wm_damage(shadow_rect(prev));
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
@@ -326,10 +338,14 @@ void wm_close(Window *w, int force)
     if (!force && w->app->close && !w->app->close(w)) return;
     if (!w->minimized) anim_win(w, AN_CLOSE);
     w->closing = 1;
+    menus_built = 0;
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
     wm_damage((Rect){ 0, SCR_H - dock_panel_h() * 2, SCR_W, dock_panel_h() * 2 });
 }
+
+enum { DR_NONE, DR_MOVE, DR_RESIZE, DR_CONTENT };
+static struct { int mode; Window *w; int ox, oy, edges; Rect start; int sx, sy; } DR;
 
 static void reap(void)
 {
@@ -343,6 +359,7 @@ static void reap(void)
         memmove(&wins[i], &wins[i + 1], (nwin - i - 1) * sizeof *wins);
         nwin--;
         i--;
+        if (DR.w == w) { DR.w = NULL; DR.mode = DR_NONE; }
         free(w);
     }
 }
@@ -351,6 +368,7 @@ void wm_minimize(Window *w)
 {
     if (w->minimized || w->closing) return;
     w->minimized = 1;
+    menus_built = 0;
     anim_win(w, AN_MIN);
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
@@ -901,6 +919,12 @@ static void menu_show(int mi)
 
 static void do_action(int act);
 
+/* cache status menubar: baterai/volume/jaringan hanya dibaca ulang tiap >= 1000 ms */
+static struct {
+    long t;
+    int wifi, bars, wired, vol, muted, cap, has_batt, mixer_ok;
+} status_cache = { .t = -1000 };
+
 static void draw_status_icons(int *xr)
 {
     int x = *xr, cy = MB_H / 2;
@@ -926,13 +950,27 @@ static void draw_status_icons(int *xr)
     draw_line(&scene, x - SC(2.5), cy + SC(2.5), x + SC(1), cy + SC(6), SC(1.8), c);
     x -= SC(30);
 
+    /* segarkan cache status bila sudah 1 detik (jam di atas tetap tiap gambar) */
+    {
+        long now = now_ms();
+        if (now - status_cache.t >= 1000) {
+            status_cache.t = now;
+            FILE *f = fopen("/sys/class/power_supply/BAT0/capacity", "r");
+            if (!f) f = fopen("/sys/class/power_supply/BAT1/capacity", "r");
+            status_cache.has_batt = f != NULL;
+            status_cache.cap = 0;
+            if (f) {
+                if (fscanf(f, "%d", &status_cache.cap) != 1) status_cache.cap = 0;
+                fclose(f);
+            }
+            status_cache.mixer_ok = mixer_get(&status_cache.vol, &status_cache.muted) == 0;
+            net_state(&status_cache.wifi, &status_cache.bars, &status_cache.wired);
+        }
+    }
+
     /* baterai (bila ada) */
-    FILE *f = fopen("/sys/class/power_supply/BAT0/capacity", "r");
-    if (!f) f = fopen("/sys/class/power_supply/BAT1/capacity", "r");
-    if (f) {
-        int cap = 0;
-        if (fscanf(f, "%d", &cap) != 1) cap = 0;
-        fclose(f);
+    if (status_cache.has_batt) {
+        int cap = status_cache.cap;
         snprintf(buf, sizeof buf, "%d%%", cap);
         int tw = text_width(FONT_UI, SC(12), buf);
         int bw = SC(22), bh = SC(11);
@@ -947,16 +985,14 @@ static void draw_status_icons(int *xr)
     }
 
     /* volume */
-    int vol, muted;
-    if (mixer_get(&vol, &muted) == 0) {
+    if (status_cache.mixer_ok) {
         status_vol = (Rect){ x - SC(24), 0, SC(26), MB_H };
-        draw_speaker(&scene, x - SC(13), cy, SC(1.05f), vol, muted, c);
+        draw_speaker(&scene, x - SC(13), cy, SC(1.05f), status_cache.vol, status_cache.muted, c);
         x -= SC(30);
     } else status_vol = (Rect){ 0 };
 
     /* jaringan: Wi-Fi (busur = kekuatan sinyal) atau kabel */
-    int wifi, bars, wired;
-    net_state(&wifi, &bars, &wired);
+    int wifi = status_cache.wifi, bars = status_cache.bars, wired = status_cache.wired;
     status_net = (Rect){ x - SC(20), 0, SC(22), MB_H };
     if (wired && wifi != 2) {
         float ix = x - SC(9);
@@ -982,7 +1018,7 @@ static void draw_status_icons(int *xr)
 static void draw_menubar(void)
 {
     if (rect_empty(rect_isect(gfx_get_clip(), (Rect){ 0, 0, SCR_W, MB_H }))) return;
-    build_menus();
+    if (!menus_built) { build_menus(); menus_built = 1; }
     fill_rect(&scene, 0, 0, SCR_W, MB_H, T.menubar);
     fill_rect(&scene, 0, MB_H - 1, SCR_W, 1, T.dark ? ARGB(60, 0, 0, 0) : ARGB(25, 0, 0, 0));
     int x = SC(10);
@@ -1779,7 +1815,7 @@ static void draw_window_ex(Window *w, int active, int shadow)
     if (shadow) win_shadow(w->x, w->y, w->w, w->h, WIN_R, active, 255);
     u32 tb = w->tb_color ? w->tb_color : (active ? T.tb : T.tb_inactive);
     fill_rrect(&scene, fr.x, fr.y, fr.w, fr.h, WIN_R, tb);
-    blit_rounded(&scene, w->x, w->y + TB_H, &w->surf, 0, WIN_R);
+    if (w->surf.px) blit_rounded(&scene, w->x, w->y + TB_H, &w->surf, 0, WIN_R);   /* px NULL bila alokasi gagal */
     fill_rect(&scene, w->x, w->y + TB_H - 1, w->w, 1, w->tb_dark || T.dark ? ARGB(90, 0, 0, 0) : ARGB(28, 0, 0, 0));
     stroke_rrect(&scene, fr.x, fr.y, fr.w, fr.h, WIN_R, T.border);
     if (T.dark) stroke_rrect(&scene, fr.x + 1, fr.y + 1, fr.w - 2, fr.h - 2, WIN_R - 1, ARGB(22, 255, 255, 255));
@@ -1840,7 +1876,7 @@ static int anim_hides(const Window *w)
 static int win_snapshot(Window *w, Surface *img)
 {
     if (surf_alloc(img, w->w, w->h)) return -1;
-    if (w->dirty && w->app->draw) { gfx_noclip(&w->surf); w->app->draw(w); w->dirty = 0; }
+    if (w->dirty && w->app->draw && w->surf.px) { gfx_noclip(&w->surf); w->app->draw(w); w->dirty = 0; }
     Surface save = scene;
     int sx = w->x, sy = w->y;
     scene = *img;
@@ -1965,7 +2001,7 @@ static void render(void)
         Window *w = wins[i];
         if (w->dirty && !w->closing) {
             gfx_noclip(&w->surf);
-            if (w->app->draw) w->app->draw(w);
+            if (w->app->draw && w->surf.px) w->app->draw(w);   /* px NULL: lewati sampai alokasi berhasil */
             w->dirty = 0;
             if (!w->minimized) wm_damage(frame_rect(w));
         }
@@ -2055,6 +2091,7 @@ void open_path(const char *path)
     struct stat st;
     if (stat(path, &st)) return;
     if (S_ISDIR(st.st_mode)) { files_open(path); return; }
+    if (!S_ISREG(st.st_mode)) return;
     /* ELF yang bisa dieksekusi -> jalankan di terminal */
     FILE *f = fopen(path, "rb");
     char magic[4] = { 0 };
@@ -2072,8 +2109,6 @@ void open_path(const char *path)
 }
 
 /* ------------------------------------------------------------ input */
-enum { DR_NONE, DR_MOVE, DR_RESIZE, DR_CONTENT };
-static struct { int mode; Window *w; int ox, oy, edges; Rect start; int sx, sy; } DR;
 static long last_click_t;
 static int last_click_x, last_click_y, click_count;
 
@@ -2364,7 +2399,7 @@ static void handle_key(Event *e)
         }
     }
     if (rk) { if (!e->repeat) rk->app->raw_key(rk, e); return; }   /* klien mengulang tombol sendiri */
-    if (e->key == KEY_F10 && !m) { build_menus(); menu_show(1); return; }
+    if (e->key == KEY_F10 && !m) { menus_built = 0; build_menus(); menus_built = 1; menu_show(1); return; }
     if (f && f->app->key) f->app->key(f, e);
 }
 
@@ -2578,7 +2613,7 @@ int main(int argc, char **argv)
             }
         }
         if (strchr(demo, 'p')) { wm_spotlight(); snprintf(SP.in.text, sizeof SP.in.text, "hel"); SP.in.cur = 3; spot_update(); }
-        if (strchr(demo, 'M')) { build_menus(); menu_open = 2; menu_hover = 1; }
+        if (strchr(demo, 'M')) { menus_built = 0; build_menus(); menus_built = 1; menu_open = 2; menu_hover = 1; }
         if (strchr(demo, 'd')) { dock_in = 1; cur_x = SCR_W / 2 + SC(30); cur_y = SCR_H - SC(30); dock_layout(); dock_hover = dock_hit(cur_x, cur_y); }
         if (strchr(demo, 'D')) { CFG.dark = 1; wm_apply_theme(); }
         if (getenv("SDE_WALL")) wm_set_wallpaper(atoi(getenv("SDE_WALL")));
@@ -2603,21 +2638,21 @@ int main(int argc, char **argv)
     long last_frame = 0;
     while (running) {
         reap();
-        struct pollfd pfd[96];
-        Window *pw[96];
+        struct pollfd pfd[160];
+        Window *pw[160];
         int fds[32], n = 0;
         int ni = input_fds(fds, 32);
         for (int i = 0; i < ni; i++) { pfd[n] = (struct pollfd){ fds[i], POLLIN, 0 }; pw[n++] = NULL; }
-        for (int i = 0; i < nwin && n < 95; i++) {
+        for (int i = 0; i < nwin && n < COUNT(pfd) - 3; i++) {
             Window *w = wins[i];
             int fd = w->app->pollfd ? w->app->pollfd(w) : -1;
             if (fd >= 0 && !w->closing) { pfd[n] = (struct pollfd){ fd, POLLIN, 0 }; pw[n++] = w; }
         }
         int wfd = wl_fd();
-        if (wfd >= 0) { pfd[n] = (struct pollfd){ wfd, POLLIN, 0 }; pw[n++] = NULL; }
+        if (wfd >= 0 && n < COUNT(pfd)) { pfd[n] = (struct pollfd){ wfd, POLLIN, 0 }; pw[n++] = NULL; }
         wl_flush();
         int dfd = fb_pollfd(), dslot = -1;
-        if (dfd >= 0) { dslot = n; pfd[n] = (struct pollfd){ dfd, POLLIN, 0 }; pw[n++] = NULL; }
+        if (dfd >= 0 && n < COUNT(pfd)) { dslot = n; pfd[n] = (struct pollfd){ dfd, POLLIN, 0 }; pw[n++] = NULL; }
         int timeout = 1000 - (int)(now_ms() % 1000) + 5;
         if (OSD.until) timeout = MIN(timeout, MAX(10, (int)(OSD.until - now_ms())));
         if (frame_pending()) {

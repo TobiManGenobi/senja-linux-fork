@@ -487,7 +487,7 @@ pub fn blit_rounded(dst: &mut Canvas, clip: Rect, dx: i32, dy: i32, src: &Image,
 
 pub fn blit_scaled(dst: &mut Canvas, clip: Rect, dx: i32, dy: i32, dw: i32, dh: i32, src: &Image, alpha: i32) {
     let b = dst.bounds(clip, dx, dy, dw, dh);
-    if b.empty() || dw <= 0 || dh <= 0 {
+    if b.empty() || dw <= 0 || dh <= 0 || src.w <= 0 || src.h <= 0 {
         return;
     }
     let (sw, sh) = (src.w as f32, src.h as f32);

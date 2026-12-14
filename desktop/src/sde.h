@@ -218,6 +218,7 @@ void    wm_damage(Rect r);
 void    wm_damage_all(void);
 void    wm_window_dirty(Window *w);
 void    wm_set_title(Window *w, const char *t);
+void    wm_menus_changed(void);
 Rect    wm_work_area(void);
 void    wm_apply_theme(void);
 void    wm_config_save(void);

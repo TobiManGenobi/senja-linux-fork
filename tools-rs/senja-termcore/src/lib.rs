@@ -24,7 +24,11 @@ pub struct TState {
 
 #[no_mangle]
 pub extern "C" fn tc_new(cols: c_int, rows: c_int) -> *mut Term {
-    Box::into_raw(Box::new(Term::new(cols, rows)))
+    // NULL bila alokasi gagal, sesuai kontrak di termcore.h (tanpa abort)
+    match Term::new(cols, rows) {
+        Some(t) => Box::into_raw(Box::new(t)),
+        None => ptr::null_mut(),
+    }
 }
 
 /// # Safety
@@ -53,8 +57,7 @@ pub unsafe extern "C" fn tc_resize(t: *mut Term, cols: c_int, rows: c_int) -> c_
     if t.is_null() {
         return -1;
     }
-    (*t).resize(cols, rows);
-    0
+    if (*t).resize(cols, rows) { 0 } else { -1 }
 }
 
 /// # Safety

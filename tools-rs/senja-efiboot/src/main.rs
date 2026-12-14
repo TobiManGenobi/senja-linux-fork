@@ -178,6 +178,9 @@ fn gpt_part(disk: &str, pn: u32) -> R<(u64, u64, [u8; 16])> {
 fn cmd_add(disk: &str, pn: u32, path: &str, label: &str, first: bool) -> R<()> {
     let (st, sz, g) = gpt_part(disk, pn)?;
     let b = opt::encode(label, pn, st, sz, &g, path);
+    if b.is_empty() {
+        return fail("path boot terlalu panjang (melebihi batas load option UEFI)");
+    }
     let ents = load()?;
     // pasang ulang: perbarui entri yang sama
     let num = match ents.iter().find(|e| e.label.eq_ignore_ascii_case(label)) {

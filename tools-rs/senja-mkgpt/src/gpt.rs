@@ -231,6 +231,15 @@ impl Gpt {
             return Err(Error::BackupBad);
         }
         let belba = get64(&hb[72..]);
+        // header cadangan harus menunjuk balik: alternate_lba cocok, dan entri cadangan
+        // tepat mendahului header cadangan di dalam disk (tanpa membiarkan LBA liar)
+        if get64(&hb[24..]) != alt
+            || belba == 0
+            || belba.checked_add(tsec).map_or(true, |e| e > n)
+            || alt.checked_sub(tsec) != Some(belba)
+        {
+            return Err(Error::BackupBad);
+        }
         Ok(Gpt { ss, first, last, nent, esz, hsz, elba, belba, alt, h, hb, tab })
     }
 

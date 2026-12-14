@@ -44,6 +44,31 @@ fn main() -> ExitCode {
         eprintln!("spk-verify: kunci publik tidak valid");
         return ExitCode::from(2);
     };
+    // batas ukuran dari stat sebelum membaca: pesan <= 64 MiB, tanda tangan tepat 64 byte
+    const MAKS_PESAN: u64 = 64 * 1024 * 1024;
+    let ukuran = |p: &str| match std::fs::metadata(p) {
+        Ok(m) => Ok(m.len()),
+        Err(e) => {
+            eprintln!("{p}: {e}");
+            Err(ExitCode::from(2))
+        }
+    };
+    let msg_len = match ukuran(&a[2]) {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    if msg_len > MAKS_PESAN {
+        eprintln!("spk-verify: berkas pesan {} terlalu besar ({msg_len} byte, maks {MAKS_PESAN} byte)", a[2]);
+        return ExitCode::from(2);
+    }
+    let sig_len = match ukuran(&a[3]) {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    if sig_len != 64 {
+        eprintln!("spk-verify: tanda tangan {} harus tepat 64 byte (sekarang {sig_len} byte)", a[3]);
+        return ExitCode::from(2);
+    }
     let read = |p: &str| {
         std::fs::read(p).map_err(|e| {
             eprintln!("{p}: {e}");

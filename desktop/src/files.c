@@ -294,7 +294,7 @@ static void fm_action(Window *w, int act)
         }
         break;
     case 1009: inputbar_start(&f->bar, FP_GOTO, "Pergi ke:", f->cwd); break;
-    case 1010: f->hidden = !f->hidden; fm_load(w); break;
+    case 1010: f->hidden = !f->hidden; fm_load(w); wm_menus_changed(); break;
     case 1011: fm_load(w); break;
     case 1020: if (f->hpos > 0) { f->hpos--; go(w, f->hist[f->hpos], 0); } break;
     case 1021: if (f->hpos < f->nhist - 1) { f->hpos++; go(w, f->hist[f->hpos], 0); } break;

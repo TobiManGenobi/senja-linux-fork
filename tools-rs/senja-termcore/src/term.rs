@@ -138,16 +138,36 @@ fn utf8_cp(u: &[u8]) -> u32 {
     c
 }
 
+/// Layar terisi PEN0; None bila alokasi gagal (kontrak tc_new/tc_resize: tanpa abort).
+fn try_screen(n: usize) -> Option<Vec<Cell>> {
+    let mut v: Vec<Cell> = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, PEN0);
+    Some(v)
+}
+
+/// Salinan satu baris layar untuk scrollback; None bila alokasi gagal.
+fn try_row(src: &[Cell]) -> Option<Vec<Cell>> {
+    let mut v: Vec<Cell> = Vec::new();
+    v.try_reserve_exact(src.len()).ok()?;
+    v.extend_from_slice(src);
+    Some(v)
+}
+
 impl Term {
-    pub fn new(cols: i32, rows: i32) -> Term {
+    pub fn new(cols: i32, rows: i32) -> Option<Term> {
         let cols = clamp(cols, 1, DIM_MAX);
         let rows = clamp(rows, 1, DIM_MAX);
         let n = (cols * rows) as usize;
+        let scr = try_screen(n)?;
+        let alt_scr = try_screen(n)?;
+        let mut osc: Vec<u8> = Vec::new();
+        osc.try_reserve_exact(255).ok()?;
         let mut t = Term {
             cols,
             rows,
-            scr: vec![PEN0; n],
-            alt_scr: vec![PEN0; n],
+            scr,
+            alt_scr,
             alt: false,
             sb: VecDeque::new(),
             view: 0,
@@ -174,7 +194,7 @@ impl Term {
             np: 0,
             has_par: false,
             privc: 0,
-            osc: Vec::with_capacity(255),
+            osc,
             utf: [0; 4],
             utfn: 0,
             utfneed: 0,
@@ -184,7 +204,7 @@ impl Term {
             reply: Vec::new(),
         };
         t.reset();
-        t
+        Some(t)
     }
 
     // ------------------------------------------------------------ baris & sel
@@ -799,20 +819,37 @@ impl Term {
     }
 
     /// Ubah ukuran; baris di atas kursor yang terpotong masuk scrollback.
-    pub fn resize(&mut self, cols: i32, rows: i32) {
+    /// false = alokasi gagal, keadaan TIDAK berubah (kontrak tc_resize: -1).
+    /// Semua layar/baris baru dialokasi lebih dulu; commit hanya di akhir.
+    pub fn resize(&mut self, cols: i32, rows: i32) -> bool {
         let cols = clamp(cols, 1, DIM_MAX);
         let rows = clamp(rows, 1, DIM_MAX);
         if cols == self.cols && rows == self.rows {
-            return;
+            return true;
         }
         let (oc, or) = (self.cols as usize, self.rows);
-        let mut ns = vec![PEN0; (cols * rows) as usize];
-        let mut na = ns.clone();
+        let nn = (cols * rows) as usize;
+        let (Some(mut ns), Some(mut na)) = (try_screen(nn), try_screen(nn)) else {
+            return false;
+        };
         let off = (self.cy - (rows - 1)).max(0);
-        if !self.alt {
+        // baris scrollback yang akan masuk: dialokasi sekarang, bukan saat commit
+        let mut lines: Vec<Vec<Cell>> = Vec::new();
+        if !self.alt && off > 0 {
+            if lines.try_reserve_exact(off as usize).is_err() {
+                return false;
+            }
             for y in 0..off as usize {
-                let l = self.scr[y * oc..(y + 1) * oc].to_vec();
-                self.sb_push(l);
+                match try_row(&self.scr[y * oc..(y + 1) * oc]) {
+                    Some(l) => lines.push(l),
+                    None => return false,
+                }
+            }
+            // sb_push membuang yang tertua bila penuh: pertumbuhan bersih <= ini,
+            // dan kapasitas deque dicadangkan fallibel sebelum keadaan diubah
+            let grow = lines.len().min(SB_MAX.saturating_sub(self.sb.len()));
+            if self.sb.try_reserve(grow).is_err() {
+                return false;
             }
         }
         let (c, w) = (cols as usize, (cols as usize).min(oc));
@@ -823,6 +860,9 @@ impl Term {
             na[d..d + w].copy_from_slice(&self.alt_scr[s..s + w]);
             y += 1;
         }
+        for l in lines {
+            self.sb_push(l);
+        }
         self.scr = ns;
         self.alt_scr = na;
         self.cols = cols;
@@ -831,6 +871,7 @@ impl Term {
         self.cx = clamp(self.cx, 0, cols - 1);
         self.top = 0;
         self.bot = rows - 1;
+        true
     }
 }
 
@@ -850,7 +891,7 @@ mod tests {
 
     #[test]
     fn plain_text_and_wrap() {
-        let mut t = Term::new(5, 3);
+        let mut t = Term::new(5, 3).unwrap();
         t.feed(b"helloXY");
         assert_eq!(text(&t, 0), "hello");
         assert_eq!(text(&t, 1), "XY");
@@ -859,7 +900,7 @@ mod tests {
 
     #[test]
     fn pending_wrap_survives_sgr() {
-        let mut t = Term::new(5, 3);
+        let mut t = Term::new(5, 3).unwrap();
         t.feed(b"abcde\x1b[31mf");
         assert_eq!(text(&t, 0), "abcde");
         assert_eq!(text(&t, 1), "f");
@@ -868,14 +909,14 @@ mod tests {
 
     #[test]
     fn private_m_is_not_sgr() {
-        let mut t = Term::new(10, 2);
+        let mut t = Term::new(10, 2).unwrap();
         t.feed(b"\x1b[>4;2mA");
         assert_eq!(t.row(0).unwrap()[0].attr, 0);
     }
 
     #[test]
     fn sgr_256_and_truecolor() {
-        let mut t = Term::new(10, 2);
+        let mut t = Term::new(10, 2).unwrap();
         t.feed(b"\x1b[38;5;196;48;2;1;2;3;1mA\x1b[0mB");
         let r = t.row(0).unwrap();
         assert_eq!(r[0].fg, 196);
@@ -886,7 +927,7 @@ mod tests {
 
     #[test]
     fn cup_clamped_and_huge_params() {
-        let mut t = Term::new(10, 5);
+        let mut t = Term::new(10, 5).unwrap();
         t.feed(b"\x1b[999999999;999999999H");
         assert_eq!((t.cx, t.cy), (9, 4));
         t.feed(b"\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20H");
@@ -895,7 +936,7 @@ mod tests {
 
     #[test]
     fn scroll_region_and_scrollback() {
-        let mut t = Term::new(4, 3);
+        let mut t = Term::new(4, 3).unwrap();
         t.feed(b"1\r\n2\r\n3\r\n4");
         assert_eq!(t.sb_len(), 1);
         assert_eq!(t.sb_line(0).unwrap()[0].ch, '1' as u32);
@@ -908,7 +949,7 @@ mod tests {
 
     #[test]
     fn alt_screen_1049() {
-        let mut t = Term::new(6, 2);
+        let mut t = Term::new(6, 2).unwrap();
         t.feed(b"main\x1b[?1049h\x1b[HALT");
         assert!(t.alt);
         assert_eq!(text(&t, 0), "ALT");
@@ -921,7 +962,7 @@ mod tests {
 
     #[test]
     fn insert_delete_chars() {
-        let mut t = Term::new(6, 1);
+        let mut t = Term::new(6, 1).unwrap();
         t.feed(b"abcdef\r\x1b[2@");
         assert_eq!(text(&t, 0), "  abcd");
         t.feed(b"\x1b[3P");
@@ -932,7 +973,7 @@ mod tests {
 
     #[test]
     fn utf8_and_errors() {
-        let mut t = Term::new(8, 1);
+        let mut t = Term::new(8, 1).unwrap();
         t.feed("é€😀".as_bytes());
         t.feed(b"\xC3A\x80\xFF\x80\x80\x80");
         let r: Vec<u32> = t.row(0).unwrap().iter().map(|c| c.ch).collect();
@@ -941,7 +982,7 @@ mod tests {
 
     #[test]
     fn utf8_split_across_feeds() {
-        let mut t = Term::new(4, 1);
+        let mut t = Term::new(4, 1).unwrap();
         let e = "€".as_bytes();
         t.feed(&e[..1]);
         t.feed(&e[1..]);
@@ -950,7 +991,7 @@ mod tests {
 
     #[test]
     fn osc_title_truncated() {
-        let mut t = Term::new(4, 1);
+        let mut t = Term::new(4, 1).unwrap();
         t.feed(b"\x1b]2;hello\x07");
         assert_eq!(t.title_str(), b"hello");
         let mut long = b"\x1b]0;".to_vec();
@@ -964,7 +1005,7 @@ mod tests {
 
     #[test]
     fn replies_bounded() {
-        let mut t = Term::new(10, 3);
+        let mut t = Term::new(10, 3).unwrap();
         t.feed(b"\x1b[2;5H\x1b[6n\x1b[5n\x1b[>c");
         assert_eq!(t.take_reply(4096), b"\x1b[2;5R\x1b[0n\x1b[>0;10;0c");
         for _ in 0..10000 {
@@ -976,7 +1017,7 @@ mod tests {
 
     #[test]
     fn private_modes() {
-        let mut t = Term::new(4, 4);
+        let mut t = Term::new(4, 4).unwrap();
         t.feed(b"\x1b[?1;2004h\x1b[?25l\x1b[4h");
         assert!(t.appcursor && t.bracket && !t.cursor_vis && t.insert);
         t.feed(b"\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[4l");
@@ -987,7 +1028,7 @@ mod tests {
 
     #[test]
     fn dec_line_drawing() {
-        let mut t = Term::new(4, 1);
+        let mut t = Term::new(4, 1).unwrap();
         t.feed(b"\x1b(0qx\x1b(Bq");
         let r: Vec<u32> = t.row(0).unwrap().iter().map(|c| c.ch).collect();
         assert_eq!(&r[..3], &[0x2500, 0x2502, 'q' as u32]);
@@ -995,7 +1036,7 @@ mod tests {
 
     #[test]
     fn resize_pushes_rows_above_cursor() {
-        let mut t = Term::new(4, 4);
+        let mut t = Term::new(4, 4).unwrap();
         t.feed(b"a\r\nb\r\nc\r\nd");
         t.resize(2, 2);
         assert_eq!(t.sb_len(), 2);
@@ -1008,7 +1049,7 @@ mod tests {
 
     #[test]
     fn scrollback_limit_and_view() {
-        let mut t = Term::new(2, 1);
+        let mut t = Term::new(2, 1).unwrap();
         for _ in 0..SB_MAX + 10 {
             t.feed(b"x\n");
         }

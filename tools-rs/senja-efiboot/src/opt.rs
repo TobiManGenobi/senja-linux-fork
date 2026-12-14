@@ -68,8 +68,21 @@ pub fn parse(num: u16, d: &[u8]) -> Option<Entry> {
 }
 
 /// Load option aktif: HD(pn, start, size, guid GPT) / File(path) / End.
-/// `/` di path diubah menjadi `\`.
+/// `/` di path diubah menjadi `\`. Kosong bila path/node melampaui jangkauan u16
+/// (panjang daftar device path & node File adalah u16) — pemanggil harus menolak.
 pub fn encode(label: &str, pn: u32, start: u64, size: u64, guid: &[u8; 16], path: &str) -> Vec<u8> {
+    let p0 = path.replace('/', "\\");
+    // panjang node File dan daftar device path harus muat u16 (HD 42 + File + End 4)
+    let Some(fl) = p0
+        .len()
+        .checked_add(1)
+        .and_then(|l| l.checked_mul(2))
+        .and_then(|l| l.checked_add(4))
+        .filter(|f| *f <= u16::MAX as usize)
+        .filter(|f| f.checked_add(42 + 4).is_some_and(|t| t <= u16::MAX as usize))
+    else {
+        return Vec::new();
+    };
     let mut b = LOAD_OPTION_ACTIVE.to_le_bytes().to_vec();
     b.extend_from_slice(&[0, 0]); // panjang daftar device path, diisi di bawah
     ucs2(label, &mut b);
@@ -80,8 +93,8 @@ pub fn encode(label: &str, pn: u32, start: u64, size: u64, guid: &[u8; 16], path
     b.extend_from_slice(&size.to_le_bytes());
     b.extend_from_slice(guid);
     b.extend_from_slice(&[2, 2]);
-    let p = path.replace('/', "\\");
-    let fl = (4 + 2 * (p.len() + 1)) as u16;
+    let p = p0;
+    let fl = fl as u16;
     b.extend_from_slice(&[4, 4]);
     b.extend_from_slice(&fl.to_le_bytes());
     ucs2(&p, &mut b);

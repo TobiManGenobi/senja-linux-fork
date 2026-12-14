@@ -5,8 +5,10 @@
 # difftest.c dengan termcore.c dan dengan pustaka Rust, lalu membandingkan keluarannya.
 set -eu
 N=${1:-1000} STEPS=${2:-60}
+[ "$N" -ge 1 ] 2>/dev/null || { echo "JUMLAH_SEED harus >= 1" >&2; exit 1; }
 R=/work/hosttools/rust RT=x86_64-unknown-linux-musl CC=/work/tc/bin/x86_64-linux-musl-gcc
-D=/tmp/fbdiff T=/src/tools-rs/senja-fb
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+T=/src/tools-rs/senja-fb
 mkdir -p $D/unwind
 cp "$("$R/bin/rustc" --print sysroot)/lib/rustlib/$RT/lib/self-contained/libunwind.a" $D/unwind/
 (cd /src/tools-rs && PATH=$R/bin:$PATH CARGO_HOME=/work/cargo CARGO_TARGET_DIR=$D/target \
@@ -22,7 +24,7 @@ fail=0
 for s in $(seq 1 "$N"); do
     $D/dt_c "$s" "$STEPS" > $D/c.txt 2>&1
     $D/dt_rs "$s" "$STEPS" > $D/rs.txt 2>&1 || { echo "seed $s: Rust gagal (kode $?)"; fail=1; continue; }
-    ASAN_OPTIONS=detect_leaks=0 $D/dt_asan "$s" "$STEPS" > $D/asan.txt 2>&1 || { echo "seed $s: ASan/UBSan pada C"; fail=1; }
+    ASAN_OPTIONS=detect_leaks=1 $D/dt_asan "$s" "$STEPS" > $D/asan.txt 2>&1 || { echo "seed $s: ASan/UBSan pada C"; fail=1; }
     cmp -s $D/c.txt $D/asan.txt || { echo "seed $s: C (musl) != C (ASan)"; fail=1; }
     if ! cmp -s $D/c.txt $D/rs.txt; then
         echo "seed $s: BEDA"; diff $D/c.txt $D/rs.txt | head -6; fail=1

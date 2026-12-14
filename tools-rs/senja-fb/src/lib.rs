@@ -655,6 +655,9 @@ impl Fb {
         if self.dfd < 0 || self.hc.dead {
             return -1;
         }
+        if w <= 0 || h <= 0 {
+            return -1;
+        }
         if self.hc.map.is_null() && self.hc_alloc() != 0 {
             return self.cursor_dead();
         }

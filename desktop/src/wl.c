@@ -27,6 +27,7 @@ void wl_draw_cursor(Surface *s, int x, int y) {}
 void wl_quit(void) {}
 #else
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -79,6 +80,8 @@ struct WSurf {
     /* tertunda (sampai commit) */
     struct wl_resource *p_buf;
     int p_attach, p_dx, p_dy, p_scale;
+    Rect pdmg_s, pdmg_b;                    /* damage tertunda: ruang surface / ruang buffer */
+    int has_dmg_s, has_dmg_b;
     struct wl_list p_frames;
     /* sekarang */
     u32 *px;
@@ -143,13 +146,14 @@ static int buttons_down;
 static u32 pressed[32];
 static int npressed, last_mods = -1;
 
-static XSurf *root_of(XSurf *x) { while (x && x->kind == 2 && x->parent) x = x->parent; return x; }
+static XSurf *root_of(XSurf *x) { int n = 0; while (x && x->kind == 2 && x->parent && ++n < 256) x = x->parent; return x; }
 
-static WSurf *main_surf(WSurf *s) { while (s && s->role == R_SUB && s->sub && s->sub->parent) s = s->sub->parent; return s; }
+static WSurf *main_surf(WSurf *s) { int n = 0; while (s && s->role == R_SUB && s->sub && s->sub->parent && ++n < 256) s = s->sub->parent; return s; }
 
 /* titik asal geometri jendela di layar (piksel fisik) */
 static void geo_origin(XSurf *x, int *ox, int *oy)
 {
+    if (!x) { *ox = 0; *oy = 0; return; }
     Window *w = x->win;
     *ox = w ? w->x : 0;
     *oy = w ? w->y + WTB(w) : 0;
@@ -181,6 +185,7 @@ static inline u32 over(u32 d, u32 c)    /* c premultiplied ARGB di atas d */
 
 static void draw_tree(Surface *dst, WSurf *s, int ox, int oy, Rect clip)
 {
+    if (!dst || !dst->px) return;   /* permukaan tujuan bisa NULL bila alokasi gagal */
     if (s->px && s->bw > 0 && s->bh > 0) {
         int sc = s->scale > 0 ? s->scale : 1;
         int dw = s->bw * S / sc, dh = s->bh * S / sc;
@@ -400,7 +405,7 @@ static void kb_enter(WSurf *s)
     }
     focus_kb = s;
     last_mods = -1;
-    if (!s) return;
+    if (!s) { npressed = 0; return; }
     struct wl_array keys;
     wl_array_init(&keys);
     for (int i = 0; i < npressed; i++) {
@@ -456,10 +461,21 @@ static void s_attach(struct wl_client *c, struct wl_resource *r, struct wl_resou
     WSurf *s = wl_resource_get_user_data(r);
     s->p_buf = buf;
     s->p_attach = 1;
-    if (wl_resource_get_version(r) < 5) { s->p_dx = dx; s->p_dy = dy; }
+    if (wl_resource_get_version(r) < 5) { s->p_dx = CLAMP(dx, -65536, 65536); s->p_dy = CLAMP(dy, -65536, 65536); }
 }
 
-static void s_damage(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h) {}
+static void surf_dmg_union(Rect *acc, int *has, Rect r)
+{
+    if (r.w <= 0 || r.h <= 0) return;
+    if (!*has) { *acc = r; *has = 1; }
+    else *acc = rect_union(*acc, r);
+}
+
+static void s_damage(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    WSurf *s = wl_resource_get_user_data(r);
+    surf_dmg_union(&s->pdmg_s, &s->has_dmg_s, (Rect){ x, y, w, h });
+}
 
 static void s_frame(struct wl_client *c, struct wl_resource *r, uint32_t id)
 {
@@ -477,13 +493,14 @@ static void s_scale(struct wl_client *c, struct wl_resource *r, int32_t sc)
 {
     WSurf *s = wl_resource_get_user_data(r);
     if (sc < 1) { wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SCALE, "scale < 1"); return; }
+    if (sc > 64) sc = 64;   /* batasi: cegah overflow ukuran buffer dari klien */
     s->p_scale = sc;
 }
 
 static void s_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
 {
     WSurf *s = wl_resource_get_user_data(r);
-    s->p_dx = x; s->p_dy = y;
+    s->p_dx = CLAMP(x, -65536, 65536); s->p_dy = CLAMP(y, -65536, 65536);
 }
 
 static void damage_window_of(WSurf *s)
@@ -509,19 +526,51 @@ static void copy_buffer(WSurf *s, struct wl_resource *buf)
     int w = wl_shm_buffer_get_width(sb), h = wl_shm_buffer_get_height(sb), st = wl_shm_buffer_get_stride(sb);
     u32 fmt = wl_shm_buffer_get_format(sb);
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
-    if (w != s->bw || h != s->bh || !s->px) {
+    int full = (w != s->bw || h != s->bh || !s->px);
+    if (full) {
         free(s->px);
         s->px = malloc((size_t)w * h * 4);
         if (!s->px) { s->bw = s->bh = 0; return; }
         s->bw = w; s->bh = h;
     }
+    /* hanya daerah yang rusak (dijepit ke ukuran buffer); tanpa damage berarti salin penuh */
+    Rect r = { 0, 0, w, h };
+    if (!full && (s->has_dmg_s || s->has_dmg_b)) {
+        /* kedua kanal damage digabung: damage surface dijepit ke ruang surface
+         * dulu (long long agar x/w ekstrem dari klien tidak overflow), baru
+         * diskalakan dan dijepit ke buffer; damage buffer dijepit ke buffer */
+        Rect u = { 0, 0, 0, 0 };
+        if (s->has_dmg_s) {
+            int sc = s->p_scale ? s->p_scale : s->scale;
+            if (sc < 1) sc = 1;
+            long long sw = w / sc, sh = h / sc;
+            long long x0 = CLAMP((long long)s->pdmg_s.x, 0LL, sw);
+            long long y0 = CLAMP((long long)s->pdmg_s.y, 0LL, sh);
+            long long x1 = CLAMP((long long)s->pdmg_s.x + s->pdmg_s.w, 0LL, sw);
+            long long y1 = CLAMP((long long)s->pdmg_s.y + s->pdmg_s.h, 0LL, sh);
+            if (x1 > x0 && y1 > y0) {
+                Rect sr = { (int)(x0 * sc), (int)(y0 * sc), (int)((x1 - x0) * sc), (int)((y1 - y0) * sc) };
+                u = rect_union(u, rect_isect(sr, (Rect){ 0, 0, w, h }));
+            }
+        }
+        if (s->has_dmg_b) {
+            long long x0 = CLAMP((long long)s->pdmg_b.x, 0LL, (long long)w);
+            long long y0 = CLAMP((long long)s->pdmg_b.y, 0LL, (long long)h);
+            long long x1 = CLAMP((long long)s->pdmg_b.x + s->pdmg_b.w, 0LL, (long long)w);
+            long long y1 = CLAMP((long long)s->pdmg_b.y + s->pdmg_b.h, 0LL, (long long)h);
+            if (x1 > x0 && y1 > y0)
+                u = rect_union(u, (Rect){ (int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0) });
+        }
+        r = u;
+    }
     wl_shm_buffer_begin_access(sb);
     const u8 *src = wl_shm_buffer_get_data(sb);
-    for (int y = 0; y < h; y++) {
+    for (int y = r.y; y < r.y + r.h; y++) {
         const u32 *row = (const u32 *)(src + (size_t)y * st);
-        u32 *d = s->px + (size_t)y * w;
-        if (fmt == WL_SHM_FORMAT_XRGB8888) for (int x = 0; x < w; x++) d[x] = row[x] | 0xFF000000u;
-        else memcpy(d, row, (size_t)w * 4);
+        u32 *d = s->px + (size_t)y * w + r.x;
+        const u32 *sp = row + r.x;
+        if (fmt == WL_SHM_FORMAT_XRGB8888) for (int x = 0; x < r.w; x++) d[x] = sp[x] | 0xFF000000u;
+        else memcpy(d, sp, (size_t)r.w * 4);
     }
     wl_shm_buffer_end_access(sb);
 }
@@ -541,6 +590,7 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
         s->p_attach = 0;
         s->p_buf = NULL;
     }
+    s->has_dmg_s = s->has_dmg_b = 0;   /* damage hanya berlaku untuk commit ini */
     if (s->p_scale) { s->scale = s->p_scale; s->p_scale = 0; }
     if (s->role == R_CURSOR) { s->cur_hx -= s->p_dx; s->cur_hy -= s->p_dy; }
     s->p_dx = s->p_dy = 0;
@@ -555,7 +605,11 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
     else if (s->role == R_CURSOR && s == cursor_surf) { cur_hx = s->cur_hx; cur_hy = s->cur_hy; wm_damage((Rect){ 0, 0, SCR_W, SCR_H }); }
 }
 
-static void s_damage_buffer(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h) {}
+static void s_damage_buffer(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    WSurf *s = wl_resource_get_user_data(r);
+    surf_dmg_union(&s->pdmg_b, &s->has_dmg_b, (Rect){ x, y, w, h });
+}
 
 static const struct wl_surface_interface surface_impl = {
     .destroy = s_destroy, .attach = s_attach, .damage = s_damage, .frame = s_frame,
@@ -572,7 +626,7 @@ static void surface_gone(struct wl_resource *r)
     if (s->sub) { damage_window_of(s); wl_list_remove(&s->sub->link); wl_list_init(&s->sub->link); s->sub->s = NULL; s->sub->parent = NULL; }
     WSub *ch, *tmp;
     wl_list_for_each_safe(ch, tmp, &s->children, link) { wl_list_remove(&ch->link); wl_list_init(&ch->link); ch->parent = NULL; if (ch->s) ch->s->sub = NULL, ch->s->role = R_NONE; }
-    if (focus_kb == s) focus_kb = NULL;
+    if (focus_kb == s) { focus_kb = NULL; npressed = 0; last_mods = -1; }
     if (focus_ptr == s) focus_ptr = NULL;
     if (cursor_surf == s) { cursor_surf = NULL; wm_damage((Rect){ 0, 0, SCR_W, SCR_H }); }
     struct wl_resource *cb, *t2;
@@ -627,7 +681,7 @@ static void sub_pos(struct wl_client *c, struct wl_resource *r, int32_t x, int32
 {
     WSub *b = wl_resource_get_user_data(r);
     if (!b) return;
-    b->px = x; b->py = y; b->ppos = 1;
+    b->px = CLAMP(x, -SCR_W, SCR_W); b->py = CLAMP(y, -SCR_H, SCR_H); b->ppos = 1;
 }
 
 static void sub_place(struct wl_client *c, struct wl_resource *r, struct wl_resource *sib)
@@ -677,6 +731,11 @@ static void subc_get(struct wl_client *c, struct wl_resource *r, uint32_t id, st
 {
     WSurf *s = wl_resource_get_user_data(sr), *p = wl_resource_get_user_data(pr);
     if (s->role != R_NONE || s == p) { wl_resource_post_error(r, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "role"); return; }
+    int depth = 0;
+    for (WSurf *q = p; q && q->role == R_SUB && q->sub; ) {
+        q = q->sub->parent;
+        if (q == s || ++depth > 32) { wl_resource_post_error(r, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "cycle"); return; }
+    }
     WSub *b = calloc(1, sizeof *b);
     struct wl_resource *res = b ? wl_resource_create(c, &wl_subsurface_interface, 1, id) : NULL;
     if (!res) { free(b); wl_client_post_no_memory(c); return; }
@@ -877,13 +936,35 @@ static void of_accept(struct wl_client *c, struct wl_resource *r, uint32_t sr, c
 
 static void of_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd)
 {
-    if (g_clipboard) {
+    if (!g_clipboard) { close(fd); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* tutup semua fd warisan selain fd tujuan: isi clipboard hanya untuk klien ini */
+        DIR *fd_d = opendir("/proc/self/fd");
+        if (fd_d) {
+            int dfd = dirfd(fd_d);
+            struct dirent *de;
+            while ((de = readdir(fd_d))) {
+                if (de->d_name[0] == '.') continue;
+                int f = atoi(de->d_name);
+                if (f != fd && f != dfd) close(f);
+            }
+            closedir(fd_d);
+        }
         int fl = fcntl(fd, F_GETFL);
         if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
         const char *p = g_clipboard;
         size_t n = strlen(p);
         while (n) { ssize_t k = write(fd, p, n); if (k <= 0) { if (k < 0 && errno == EINTR) continue; break; } p += k; n -= k; }
+        close(fd);
+        _exit(0);
     }
+    if (pid > 0) { close(fd); return; }
+    /* fork gagal: satu kali tulis tanpa memblokir loop event */
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    ssize_t k = write(fd, g_clipboard, strlen(g_clipboard));
+    (void)k;
     close(fd);
 }
 static void of_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
@@ -937,13 +1018,13 @@ static void bind_ddm(struct wl_client *c, void *data, uint32_t ver, uint32_t id)
 
 /* ======================================================= xdg_positioner */
 static void pos_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
-static void pos_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { Pos *p = wl_resource_get_user_data(r); p->w = w; p->h = h; }
+static void pos_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { Pos *p = wl_resource_get_user_data(r); p->w = CLAMP(w, 0, 65536); p->h = CLAMP(h, 0, 65536); }
 static void pos_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h)
-{ Pos *p = wl_resource_get_user_data(r); p->ax = x; p->ay = y; p->aw = w; p->ah = h; }
+{ Pos *p = wl_resource_get_user_data(r); p->ax = CLAMP(x, -65536, 65536); p->ay = CLAMP(y, -65536, 65536); p->aw = CLAMP(w, 0, 65536); p->ah = CLAMP(h, 0, 65536); }
 static void pos_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) { Pos *p = wl_resource_get_user_data(r); p->anchor = a; }
 static void pos_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) { Pos *p = wl_resource_get_user_data(r); p->gravity = g; }
 static void pos_adj(struct wl_client *c, struct wl_resource *r, uint32_t a) { Pos *p = wl_resource_get_user_data(r); p->adj = a; }
-static void pos_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) { Pos *p = wl_resource_get_user_data(r); p->ox = x; p->oy = y; }
+static void pos_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) { Pos *p = wl_resource_get_user_data(r); p->ox = CLAMP(x, -65536, 65536); p->oy = CLAMP(y, -65536, 65536); }
 static void pos_reactive(struct wl_client *c, struct wl_resource *r) {}
 static void pos_psize(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
 static void pos_pconf(struct wl_client *c, struct wl_resource *r, uint32_t s) {}
@@ -980,6 +1061,7 @@ static void place(const Pos *p, int anchor, int gravity, int *x, int *y)
 /* posisi popup relatif ke geometri parent; dijaga agar tetap di layar */
 static void popup_position(XSurf *x)
 {
+    if (!x->parent) return;
     Pos *p = &x->pos;
     int ox, oy, pgx, pgy, pgw, pgh;
     XSurf *par = x->parent;
@@ -1057,7 +1139,7 @@ static void xs_unmap(XSurf *x)
     }
     x->mapped = 0;
     x->configured = 0;
-    if (focus_kb && x->s == focus_kb) focus_kb = NULL;
+    if (focus_kb && x->s == focus_kb) { focus_kb = NULL; npressed = 0; last_mods = -1; }
 }
 
 static void update_frame(XSurf *x)
@@ -1131,7 +1213,9 @@ static void xs_map(XSurf *x)
         if (!x->parent || !x->parent->win) return;
         int ox, oy;
         geo_origin(x->parent, &ox, &oy);
-        w = wm_open_bare(&APP_WAYLAND, ox + x->pop_x * S, oy + x->pop_y * S, gw * S, gh * S, 1);
+        Rect wa = wm_work_area();
+        int fw = MIN(gw * S, wa.w), fh = MIN(gh * S, wa.h);
+        w = wm_open_bare(&APP_WAYLAND, ox + x->pop_x * S, oy + x->pop_y * S, fw, fh, 1);
         if (!w) return;
         w->data = x;
         w->nofocus = !x->grab;
@@ -1173,6 +1257,7 @@ static void tl_app_id(struct wl_client *c, struct wl_resource *r, const char *id
     if (!x) return;
     snprintf(x->app_id, sizeof x->app_id, "%s", id);
     app_name(x);
+    wm_menus_changed();
 }
 static void tl_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t sr, int32_t x, int32_t y) {}
 static void tl_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t sr)
@@ -1196,7 +1281,7 @@ static void tl_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, i
 static void tl_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
 {
     XSurf *x = wl_resource_get_user_data(r);
-    if (x && x->win) { x->win->min_w = MAX(w * S, SC(120)); x->win->min_h = MAX(h * S, SC(60)) + WTB(x->win); }
+    if (x && x->win) { x->win->min_w = MAX(CLAMP(w, 0, MAX(SCR_W, 1)) * S, SC(120)); x->win->min_h = MAX(CLAMP(h, 0, MAX(SCR_H, 1)) * S, SC(60)) + WTB(x->win); }
 }
 static void tl_set_max(struct wl_client *c, struct wl_resource *r)
 {
@@ -1273,17 +1358,23 @@ static void xs_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id
     XSurf *x = wl_resource_get_user_data(r);
     struct wl_resource *p = wl_resource_create(c, &xdg_popup_interface, wl_resource_get_version(r), id);
     if (!p) { wl_client_post_no_memory(c); return; }
+    XSurf *par = parent ? wl_resource_get_user_data(parent) : NULL;
+    int bad = (!par || par == x), n = 0;
+    for (XSurf *q = par; !bad && q && n++ < 256; q = q->parent)
+        if (q == x) bad = 1;
+    if (bad) { wl_resource_destroy(p); return; }
     wl_resource_set_implementation(p, &popup_impl, x, role_gone);
     x->role_res = p;
     x->kind = 2;
-    x->parent = parent ? wl_resource_get_user_data(parent) : NULL;
+    x->parent = par;
     x->pos = *(Pos *)wl_resource_get_user_data(pos);
 }
 
 static void xs_geometry(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h)
 {
     XSurf *s = wl_resource_get_user_data(r);
-    s->pgx = x; s->pgy = y; s->pgw = w; s->pgh = h; s->pgeo = 1;
+    s->pgx = CLAMP(x, -SCR_W, SCR_W); s->pgy = CLAMP(y, -SCR_H, SCR_H);
+    s->pgw = CLAMP(w, 1, MAX(SCR_W, 1)); s->pgh = CLAMP(h, 1, MAX(SCR_H, 1)); s->pgeo = 1;
 }
 
 static void xs_ack(struct wl_client *c, struct wl_resource *r, uint32_t sr)
@@ -1306,7 +1397,9 @@ static void xs_gone(struct wl_resource *r)
     if (x->deco) wl_resource_set_user_data(x->deco, NULL);
     for (int i = 0; i < ngrab; i++) if (grabs[i] == x) popup_ungrab(x);
     /* popup yang menunjuk parent ini kehilangan parent */
-    struct wl_resource *dummy; (void)dummy;
+    WSurf *s;
+    wl_list_for_each(s, &surfaces, link)
+        if (s->xdg && s->xdg != x && s->xdg->parent == x) s->xdg->parent = NULL;
     free(x);
 }
 

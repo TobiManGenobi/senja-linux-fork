@@ -416,8 +416,8 @@ static void mon_key(Window *w, Event *e)
     else return;
     if (idx >= 0 && idx < m->np) m->sel_pid = m->p[idx].pid;
     int rows = (w->surf.h - MON_TOP - SC(24)) / MON_ROW;
-    if (idx < m->scroll) m->scroll = idx;
-    if (idx >= m->scroll + rows) m->scroll = idx - rows + 1;
+    if (idx >= 0 && idx < m->scroll) m->scroll = idx;
+    if (idx >= 0 && idx >= m->scroll + rows) m->scroll = idx - rows + 1;
     wm_window_dirty(w);
 }
 

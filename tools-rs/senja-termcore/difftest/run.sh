@@ -5,8 +5,10 @@
 # difftest.c dengan termcore.c dan dengan pustaka Rust, lalu membandingkan keluarannya.
 set -eu
 N=${1:-200} STEPS=${2:-400}
+[ "$N" -ge 1 ] 2>/dev/null || { echo "JUMLAH_SEED harus >= 1" >&2; exit 1; }
 R=/work/hosttools/rust RT=x86_64-unknown-linux-musl CC=/work/tc/bin/x86_64-linux-musl-gcc
-D=/tmp/tcdiff T=/src/tools-rs/senja-termcore
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+T=/src/tools-rs/senja-termcore
 mkdir -p $D/unwind
 cp "$("$R/bin/rustc" --print sysroot)/lib/rustlib/$RT/lib/self-contained/libunwind.a" $D/unwind/
 (cd /src/tools-rs && PATH=$R/bin:$PATH CARGO_HOME=/work/cargo CARGO_TARGET_DIR=$D/target \

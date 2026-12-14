@@ -9,6 +9,7 @@ pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
 pub const SYN_REPORT: u16 = 0;
+pub const SYN_DROPPED: u16 = 3;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 pub const REL_HWHEEL: u16 = 6;
@@ -183,6 +184,7 @@ pub struct Dev {
     scroll_acc: f32,
     got_x: bool,
     got_y: bool,
+    discard_until_syn: bool,
 }
 
 /// Tempat event keluaran: event di luar kapasitas dibuang (seperti push() di input.c).
@@ -306,6 +308,13 @@ impl State {
     pub fn feed(&mut self, d: &mut Dev, evs: &[Raw], out: &mut Out, s: i32) {
         let (mut rx, mut ry, mut moved) = (0i32, 0i32, 0);
         for e in evs {
+            // sesudah SYN_DROPPED: buang sisa laporan parsial sampai SYN_REPORT berikutnya
+            if d.discard_until_syn {
+                if e.kind == EV_SYN && e.code == SYN_REPORT {
+                    d.discard_until_syn = false;
+                }
+                continue;
+            }
             let code = e.code as i32;
             if e.kind == EV_KEY {
                 if d.kind & D_PAD != 0 {
@@ -398,6 +407,20 @@ impl State {
                         moved = 2;
                     }
                 }
+            } else if e.kind == EV_SYN && e.code == SYN_DROPPED {
+                // kernel membuang event di tengah laporan: status parsial tidak bisa dipercaya,
+                // nulikan dan buang sampai SYN_REPORT. Status tombol tidak ditanyakan ulang
+                // (EVIOCGKEY) — pekerjaan masa depan bila perlu.
+                rx = 0;
+                ry = 0;
+                moved = 0;
+                d.touching = false;
+                d.fingers = 0;
+                d.has_last = false;
+                d.got_x = false;
+                d.got_y = false;
+                d.scroll_acc = 0.0;
+                d.discard_until_syn = true;
             } else if e.kind == EV_SYN && e.code == SYN_REPORT {
                 if d.kind & D_PAD != 0 {
                     self.pad_syn(d, out, s);
