@@ -94,6 +94,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "senja-fb"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "senja-font"
 version = "0.1.0"
 dependencies = [
@@ -139,6 +146,7 @@ dependencies = [
 name = "senja-sde"
 version = "0.1.0"
 dependencies = [
+ "senja-fb",
  "senja-font",
  "senja-gfx",
  "senja-input",

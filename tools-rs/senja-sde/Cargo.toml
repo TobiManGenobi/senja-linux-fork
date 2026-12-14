@@ -11,6 +11,7 @@ version.workspace = true
 crate-type = ["staticlib"]
 
 [dependencies]
+senja-fb = { path = "../senja-fb", optional = true }
 senja-font = { path = "../senja-font", optional = true }
 senja-gfx = { path = "../senja-gfx", optional = true }
 senja-input = { path = "../senja-input", optional = true }

@@ -1,7 +1,10 @@
 //! Pustaka statis Senja Desktop: fungsi `extern "C"` dari modul yang dipilih lewat fitur
 //! (mixer_* dari senja-mixer, tc_* dari senja-termcore, font/teks dari senja-font, primitif
-//! gambar dari senja-gfx, input evdev dari senja-input) ikut diekspor apa adanya.
+//! gambar dari senja-gfx, input evdev dari senja-input, keluaran layar dari senja-fb) ikut
+//! diekspor apa adanya.
 
+#[cfg(feature = "senja-fb")]
+pub use senja_fb;
 #[cfg(feature = "senja-font")]
 pub use senja_font;
 #[cfg(feature = "senja-gfx")]

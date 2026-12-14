@@ -149,7 +149,7 @@ static void drm_commit(void)
         /* flip ditolak: lanjut dengan satu buffer */
         fprintf(stderr, "sde: page flip gagal (%s), pakai satu buffer\n", strerror(errno));
         flipping = 0;
-        Rect all = { 0, 0, dmode.hdisplay, dmode.vdisplay };
+        Rect all = rect_isect((Rect){ 0, 0, dmode.hdisplay, dmode.vdisplay }, (Rect){ 0, 0, last_s->w, last_s->h });
         drm_copy(last_s, &db[cur], all);
         drm_dirty(&db[cur], all);
         acc.n = 0;

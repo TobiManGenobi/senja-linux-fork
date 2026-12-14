@@ -136,4 +136,4 @@ DEV_PKGS="git curl nodejs python vim nano tmux htop llama-cpp wordcraft gridcraf
 # alat sistem yang sudah ditulis ulang dalam Rust (tools-rs/) dan menggantikan versi C-nya
 TOOLS_RS="senja-mkgpt senja-kexec senja-efiboot spk-verify senja-audio"
 # modul Senja Desktop yang sudah dalam Rust: crate tools-rs/senja-NAMA menggantikan desktop/src/NAMA.c
-SDE_RS="senja-mixer senja-termcore senja-font senja-gfx senja-input"
+SDE_RS="senja-mixer senja-termcore senja-font senja-gfx senja-input senja-fb"

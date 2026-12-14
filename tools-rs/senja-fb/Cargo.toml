@@ -1,0 +1,10 @@
+[package]
+name = "senja-fb"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# keluaran layar Senja Desktop (DRM/KMS dengan page flip dan kursor hardware, cadangan fbdev),
+# API fb sde.h yang sama dengan desktop/src/fb.c; ditautkan lewat senja-sde
+[dependencies]
+libc.workspace = true
