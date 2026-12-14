@@ -1,0 +1,9 @@
+12/2026 session scratch backup (branch backup/session-scratch, not part of the distro source)
+- qemu-drive.py, senja-guest-steps.txt: QEMU serial driver + guest steps used for in-guest verification
+- guest.log: last guest serial transcript (successful foreign-apps run)
+- senja-build.log, senja-build-run*.sh: ISO build under rootful podman (imported builder image)
+- senja-data.img.xz (990K), senja-payload.img.xz (2.6M): guest disks (SENJA_DATA + payload), xz-compressed
+- senja-packages/: glibc-compat + squashfs-tools + zlib .spk and INDEX (signed with throwaway builder key - NOT for publishing)
+- payload-root/: guest payload staging tree (fixtures, harvested glibc-compat, bookworm bwrap wrapper)
+- artifacts/: out/senja-0.1-x86_64-mini.iso + vmlinuz from the clean rebuild (hook-free)
+Excludes deliberately: .keys/ (private signing key material - never commit), __pycache__.

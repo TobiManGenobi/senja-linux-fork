@@ -1,0 +1,32 @@
+E:1797281110
+
+P:glibc-compat
+V:2.36-9+deb12u14-1
+T:Runtime glibc untuk aplikasi asing (AppImage/program glibc): loader + library di /usr/foreign/glibc
+L:GPL-2.0-or-later AND LGPL-2.1-or-later
+D:
+I:4769826
+S:1720320
+H:39c9d55e1ba278a75531cead6662b82155bb52970264150d91bfb718cf3727ee
+F:glibc-compat-2.36-9+deb12u14-1.spk
+
+P:squashfs-tools
+V:4.7.5-1
+T:Tool squashfs (mksquashfs + unsquashfs, gzip saja)
+L:GPL-2.0-or-later
+D:zlib
+I:510804
+S:184320
+H:5fc5d9633d65904829038c443fd4903437d91185a17db281e46e9bb9799c6e39
+F:squashfs-tools-4.7.5-1.spk
+
+P:zlib
+V:1.4-1
+T:Library kompresi zlib
+L:Zlib
+D:
+I:235986
+S:81920
+H:74613a5ff5c7e5b05ea4b26b15c914d28d0b43695ea48b19fe6980f9e5b903e4
+F:zlib-1.4-1.spk
+

@@ -1,0 +1,49 @@
+GUEST-SCRIPT-START
+[1;32mbw-real[m              [0;0mhello-glibc.deb[m      [1;34mlost+found[m
+[1;34mglibc-compat[m         [0;0mhello-static.tar.xz[m  [1;32mmksquashfs-guest[m
+[1;34mglibc-extra[m          [1;32mhello.AppImage[m
+[1;32mguest-run.sh[m         [1;32mlibz.so.1[m
+TOOLS-STAGED
+[1;32mbw-real[m              [0;0mhello-glibc.deb[m      [1;34mlost+found[m
+[1;34mglibc-compat[m         [0;0mhello-static.tar.xz[m  [1;32mmksquashfs-guest[m
+[1;34mglibc-extra[m          [1;32mhello.AppImage[m
+[1;32mguest-run.sh[m         [1;32mlibz.so.1[m
+/dev/vda on /mnt/data type ext4 (rw,relatime)
+/dev/vdb on /mnt/payload type ext4 (rw,relatime)
+offset=193728
+[1;32mAppRun[m  [1;34musr[m
+LOOP-OFFSET-OK
+terpasang: hello-static (direct)
+hello-static direct hello-static.tar.xz
+halo statis
+terpasang: helloapp (direct)
+halo dari hello statis
+[0;0mVERSION[m  [1;34mlib[m      [1;34mlib64[m
+bubblewrap 0.8.0
+terpasang: hello-glibc (namespace)
+run /run tmpfs rw,relatime,mode=755 0 0
+/dev/vda /mnt/data ext4 rw,relatime 0 0
+setuidgid: can't execute '/bin/id': No such file or directory
+drwxr-xr-x    5 root     root          4096 Dec 14 19:59 [1;34m/mnt/data/foreign[m
+-rwxrwxr-x    1 senja    senja       758424 Dec 14 15:46 [1;32m/mnt/data/foreign/payload/hello-static/usr/bin/hello-static[m
+[1;34m1000[m
+drwxr-xr-x    6 root     root           120 Dec 14 19:59 [1;34m/mnt[m
+drwxr-xr-x    5 root     root          4096 Dec 14 19:59 [1;34m/mnt/data[m
+drwxr-xr-x    5 root     root          4096 Dec 14 19:59 [1;34m/mnt/data/foreign[m
+drwxr-xr-x    3 root     root           100 Dec 14 19:59 [1;34m/run[m
+drwxr-xr-x    3 root     root            60 Dec 14 19:59 [1;34m/run/user[m
+halo statis
+
+terekspor: /mnt/data/hello-static.AppImage
+offset=193728
+
+terekspor: /mnt/data/hello-glibc.AppImage
+-rwxr-xr-x    1 root     root       2692288 Dec 14 19:59 [1;32m/mnt/data/hello-glibc.AppImage[m
+-rwxr-xr-x    1 root     root        521408 Dec 14 19:59 [1;32m/mnt/data/hello-static.AppImage[m
+dihapus: hello-static
+hello-glibc namespace hello-glibc.deb
+helloapp direct hello.AppImage
+GUEST-SCRIPT-DONE
+-/bin/sh: can't access tty; job control turned off
+[1;35msenja[0m:[1;34m~[0m# [1;35msenja[0m:[1;34m~[0m# 
+=== driver exit ===
