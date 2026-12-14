@@ -390,6 +390,17 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
     <ol class="tl">
       <li>
         <div class="when">14 December 2026</div>
+        <h3>Screen output in Rust</h3>
+        <ul>
+          <li>The part of the desktop that talks to the graphics card has been rewritten in Rust: picking the monitor and its resolution, smooth tear-free updates synced to the screen refresh, the hardware mouse pointer, and the simple framebuffer fallback for older hardware.</li>
+          <li>Both versions were tested against a simulated graphics card with 1,000 random setups (different monitors and modes, cards with and without vsync, rejected or lost screen updates, failing memory allocations), and they made exactly the same calls and showed exactly the same pictures.</li>
+          <li>The test also found a rare bug in the old version, where a failed screen update could read past the end of the desktop image. It is fixed in both.</li>
+          <li>Ships with the next release.</li>
+        </ul>
+        <a class="src" href="https://github.com/ahyo/senja-linux/commit/ab15778">commit ab15778</a>
+      </li>
+      <li>
+        <div class="when">14 December 2026</div>
         <h3>Keyboard, mouse and touchpad input in Rust</h3>
         <ul>
           <li>The part of the desktop that reads the keyboard, mouse, tablet, touchpad and touchscreen has been rewritten in Rust. Plugging and unplugging devices, tap-to-click, two-finger scrolling and pointer acceleration all work as before.</li>
