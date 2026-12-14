@@ -94,6 +94,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "senja-elfprobe"
+version = "0.1.0"
+
+[[package]]
 name = "senja-fb"
 version = "0.1.0"
 dependencies = [

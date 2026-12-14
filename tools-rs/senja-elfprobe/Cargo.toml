@@ -1,0 +1,5 @@
+[package]
+name = "senja-elfprobe"
+edition.workspace = true
+license.workspace = true
+version.workspace = true

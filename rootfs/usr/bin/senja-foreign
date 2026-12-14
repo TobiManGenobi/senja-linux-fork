@@ -1,0 +1,759 @@
+#!/bin/sh
+# senja-foreign - impor & jalankan AppImage asing di Senja Linux.
+#
+# AppImage dipasang read-only (squashfs dengan offset dari senja-elfprobe)
+# di $STORE/mnt/<id> lalu dijalankan langsung dari mount itu. Paket .deb
+# dan arsip .tar.* diimpor sebagai payload dir di $STORE/payload/<id>.
+# Mode "direct" dan "bundled" dijalankan langsung; mode "namespace"
+# (butuh glibc host) hanya diterima/dijalankan bila glibc-compat terpasang
+# di $GLIBC_DIR; root menautkannya ke path standar (/lib64, multiarch) di
+# rootfs tmpfs, tanpa root loader compat dipanggil eksplisit.
+#
+#   senja-foreign import <Aplikasi.AppImage|.deb|.tar.*> [--id ID] [--entry RELPATH] [--replace]
+#   senja-foreign run <id> [argumen...]
+#   senja-foreign remove <id>
+#   senja-foreign list
+#   senja-foreign boot     (dipanggil rcS: pasang kembali AppImage terimpor)
+#   senja-foreign export <id> <out.AppImage> [--bundle-glibc]
+
+die()  { echo "senja-foreign: $*" >&2; exit 1; }
+err()  { echo "senja-foreign: $*" >&2; }
+warn() { echo "senja-foreign: $*" >&2; }
+
+# id dipakai sebagai komponen path ($STORE/<id>..., nama berkas menu): huruf
+# pertama [a-z0-9], sisanya hanya [a-z0-9._+-] (tanpa '/' jadi tak bisa kabur)
+valid_id() {
+    case "$1" in
+        '') return 1 ;;
+        [a-z0-9]*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *[!a-z0-9._+-]*) return 1 ;;
+    esac
+}
+
+# entry: path relatif di dalam payload; tanpa '/' di depan, tanpa komponen ".."
+valid_entry() {
+    case "$1" in
+        ''|/*|..|../*|*/..|*/../*) return 1 ;;
+    esac
+}
+
+usage() {
+    cat <<'EOF'
+senja-foreign - impor & jalankan AppImage/.deb/.tar asing (direct/bundled; namespace bila ada glibc-compat)
+
+  senja-foreign import <file> [--id ID] [--entry RELPATH] [--replace]
+  senja-foreign run <id> [argumen...]
+  senja-foreign remove <id>
+  senja-foreign list
+  senja-foreign boot
+  senja-foreign export <id> <out.AppImage> [--bundle-glibc]
+
+--bundle-glibc menanamkan lib glibc-compat ke AppImage hasil ekspor; bila
+entry sudah AppRun, AppRun dibiarkan apa adanya (hanya lib yang ditanam).
+
+AppImage tersimpan di partisi SENJA_DATA (/mnt/data/foreign); bila partisi
+itu tidak terpasang, semua perintah menolak jalan. Override untuk uji:
+SENJA_FOREIGN_ROOT (direktori simpan) dan SENJA_FOREIGN_APPS (direktori menu).
+EOF
+}
+
+mfield() { # mfield FIELD ID -> nilai FIELD di manifest ID
+    sed -n "s/^$1=//p" "$STORE/db/$2/manifest" 2>/dev/null | head -n 1
+}
+
+kind_of() { # kind_of ID -> dir|appimage; manifest lama tanpa kind= = appimage
+    local k
+    k=$(mfield kind "$1")
+    case "$k" in
+        dir) printf 'dir\n' ;;
+        *)   printf 'appimage\n' ;;
+    esac
+}
+
+paydir() { # paydir ID -> direktori payload ID sesuai kind di manifest
+    if [ "$(kind_of "$1")" = dir ]; then
+        printf '%s\n' "$STORE/payload/$1"
+    else
+        printf '%s\n' "$STORE/mnt/$1"
+    fi
+}
+
+compat_ver() { # compat_ver -> versi glibc-compat (isi $GLIBC_DIR/VERSION) atau kosong
+    local v
+    v=$(cat "$GLIBC_DIR/VERSION" 2>/dev/null | head -n 1)
+    printf '%s\n' "$v"
+}
+
+ver_ok() { # ver_ok NEED -> 0 bila glibc-compat cukup untuk NEED (major.minor; patch dibuang)
+    local need=$1 compat= nmaj= nmin= cmaj= cmin= rest=
+    case "$need" in ''|none) return 0 ;; esac
+    compat=$(compat_ver)
+    [ -n "$compat" ] || return 1
+    case "$need" in
+        *.*) nmaj=${need%%.*}; rest=${need#*.}; nmin=${rest%%.*} ;;
+        *)   nmaj=$need; nmin=0 ;;
+    esac
+    case "$compat" in
+        *.*) cmaj=${compat%%.*}; rest=${compat#*.}; cmin=${rest%%.*} ;;
+        *)   cmaj=$compat; cmin=0 ;;
+    esac
+    case "$nmaj.$nmin.$cmaj.$cmin" in
+        *[!0-9.]*|.*|*..*) return 1 ;;
+    esac
+    [ "$cmaj" -gt "$nmaj" ] && return 0
+    [ "$cmaj" -lt "$nmaj" ] && return 1
+    [ "$cmin" -ge "$nmin" ]
+}
+
+is_script() { # is_script BERKAS -> 0 bila dua byte pertamanya "#!"
+    [ -f "$1" ] && [ "$(head -c 2 "$1" 2>/dev/null)" = '#!' ]
+}
+
+glibc_need() { # glibc_need PAYDIR ENTRY -> maxglibc dari verneed entry, atau none
+    local pay=$1 entry=$2 out= f= o2=
+    out=$(senja-elfprobe verneed "$pay/$entry" 2>/dev/null | sed -n 's/^maxglibc=//p' | head -n 1)
+    case "$out" in
+        ''|none)
+            # entry skrip: verneed tidak berlaku padanya; ambil hasil verneed
+            # ELF pertama di usr/bin|bin (best-effort, termasuk none)
+            if is_script "$pay/$entry"; then
+                for f in "$pay/usr/bin"/* "$pay/bin"/*; do
+                    [ -f "$f" ] || continue
+                    o2=$(senja-elfprobe verneed "$f" 2>/dev/null | sed -n 's/^maxglibc=//p' | head -n 1)
+                    [ -n "$o2" ] || continue
+                    out=$o2
+                    break
+                done
+            fi
+            ;;
+    esac
+    case "$out" in '') out=none ;; esac
+    printf '%s\n' "$out"
+}
+
+find_desktop() { # find_desktop PAYDIR -> .desktop pertama di PAYDIR, lalu usr/share/applications
+    local pay=$1 f=
+    for f in "$pay"/*.desktop "$pay/usr/share/applications"/*.desktop; do
+        [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
+    done
+    return 0
+}
+
+untar_payload() { # untar_payload BERKAS_TAR TUJUAN -> ekstrak arsip tar ke TUJUAN
+    local src=$1 dest=$2
+    mkdir -p "$dest" || return 1
+    case "$src" in
+        *.xz|*.txz)
+            if command -v xz >/dev/null 2>&1; then
+                xz -dc "$src" | tar -xf - -C "$dest"
+            elif command -v unxz >/dev/null 2>&1; then
+                unxz -dc "$src" | tar -xf - -C "$dest"
+            else
+                err 'xz tidak ada (pasang xz)'
+                return 1
+            fi ;;
+        *.gz|*.tgz)
+            if command -v gzip >/dev/null 2>&1; then
+                gzip -dc "$src" | tar -xf - -C "$dest"
+            else
+                err 'gzip tidak ada (pasang gzip)'
+                return 1
+            fi ;;
+        *.bz2)
+            if command -v bzip2 >/dev/null 2>&1; then
+                bzip2 -dc "$src" | tar -xf - -C "$dest"
+            elif command -v bunzip2 >/dev/null 2>&1; then
+                bunzip2 -dc "$src" | tar -xf - -C "$dest"
+            else
+                err 'bzip2 tidak ada (pasang bzip2)'
+                return 1
+            fi ;;
+        *)
+            tar -xf "$src" -C "$dest" ;;
+    esac
+}
+
+derive_id() { # derive_id BERKAS -> id turunan dari nama berkas; gagal bila kosong
+    local s
+    s=${1##*/}
+    s=$(printf %s "$s" | tr 'A-Z' 'a-z')
+    case "$s" in
+        *.appimage) s=${s%.appimage} ;;
+        *.tar.xz)   s=${s%.tar.xz} ;;
+        *.tar.gz)   s=${s%.tar.gz} ;;
+        *.tar.bz2)  s=${s%.tar.bz2} ;;
+        *.*)
+            case "${s%.*}" in '') ;; *) s=${s%.*} ;; esac ;;
+    esac
+    s=$(printf %s "$s" | sed 's/[^a-z0-9._+-]/-/g; s/^[^a-z0-9]*//')
+    [ -n "$s" ] || return 1
+    printf '%s\n' "$s"
+}
+
+mount_id() { # mount_id ID OFFSET: pasang AppImage read-only tanpa setuid/device
+    mount -t squashfs -o ro,loop,nosuid,nodev,offset=$2 "$STORE/$1.appimage" "$STORE/mnt/$1"
+}
+
+drop_id() { # drop_id ID: lepas mount (lazy) + hapus semua jejak ID (kedua kind)
+    local id=$1
+    if mountpoint -q "$STORE/mnt/$id" 2>/dev/null; then
+        umount -l "$STORE/mnt/$id" 2>/dev/null
+    fi
+    rm -rf "$STORE/mnt/$id" "$STORE/payload/$id" "$STORE/.stage-$id" "$STORE/db/$id" "$STORE/$id.appimage" "$APPS_DIR/senja-foreign-$id.desktop"
+}
+
+fail_import() { # fail_import ID PESAN: bereskan hasil staging impor (kedua kind) lalu die
+    local id=$1
+    if mountpoint -q "$STORE/mnt/$id" 2>/dev/null; then
+        umount "$STORE/mnt/$id" 2>/dev/null || umount -l "$STORE/mnt/$id" 2>/dev/null
+    fi
+    rm -rf "$STORE/mnt/$id" "$STORE/payload/$id" "$STORE/.stage-$id" 2>/dev/null
+    rm -f "$STORE/$id.appimage" "$STORE/$id.appimage.new"
+    rm -rf "$STORE/db/$id.new"
+    die "$2"
+}
+
+resolve_icon() { # resolve_icon PAYDIR NILAI-ICON -> path absolut di payload (kosong bila nihil)
+    local pay=$1 v=$2
+    local base=${v##*/} c=
+    case "$v" in /*) return 0 ;; esac    # sudah absolut: biarkan apa adanya
+    for c in "$pay/$v.png" "$pay/$v.svg"; do
+        [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+    done
+    for c in "$pay/usr/share/icons"/*/*/"$base.png" "$pay/usr/share/icons"/*/*/"$base.svg" \
+             "$pay/usr/share/icons"/*/*/*/"$base.png" "$pay/usr/share/icons"/*/*/*/"$base.svg" \
+             "$pay/usr/share/pixmaps/$base.png" "$pay/usr/share/pixmaps/$base.svg"; do
+        [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+    done
+    [ -f "$pay/$v" ] && printf '%s\n' "$pay/$v"
+    return 0
+}
+
+make_desktop() { # make_desktop ID DEST PAYDIR [SRC]: Exec= selalu senja-foreign run ID;
+                 # SRC kosong = sintesis minimal dari payload di PAYDIR
+    local id=$1 dest=$2 pay=$3 src=${4:-}
+    local iconval= iconabs=
+    if [ -n "$src" ] && [ -f "$src" ]; then
+        iconval=$(sed -n 's/^Icon=//p' "$src" | head -n 1)
+        [ -n "$iconval" ] && iconabs=$(resolve_icon "$pay" "$iconval")
+        awk -v id="$id" -v icon="$iconabs" '
+            /^Exec=/ { next }
+            /^TryExec=/ { next }
+            /^Icon=/ { if (icon != "") print "Icon=" icon; else print; next }
+            /^\[Desktop Entry\]/ { print; print "Exec=senja-foreign run " id; ins=1; next }
+            { print }
+            END { if (!ins) print "Exec=senja-foreign run " id }
+        ' "$src" > "$dest"
+    else
+        {
+            printf '[Desktop Entry]\n'
+            printf 'Type=Application\n'
+            printf 'Name=%s\n' "$id"
+            printf 'Exec=senja-foreign run %s\n' "$id"
+            if [ -e "$pay/.DirIcon" ]; then
+                printf 'Icon=%s\n' "$pay/.DirIcon"
+            fi
+        } > "$dest"
+    fi
+}
+
+setup_senja_env() { # setup_senja_env: env user senja untuk cabang root di cmd_run.
+    # uid/gid/R/x/pay adalah local cmd_run; dalam ash local terlihat dinamis
+    # bagi fungsi yang dipanggil, jadi nama-nama itu sengaja tidak dideklarasikan ulang di sini.
+    R=/run/user/$uid
+    # $R milik user senja: symlink/berkas biasa di sana tidak boleh diikuti (seperti senja-app)
+    if [ -L "$R" ] || { [ -e "$R" ] && [ ! -d "$R" ]; }; then
+        die "$R bukan direktori biasa"
+    fi
+    mkdir -p "$R" && chown "$uid:$gid" "$R" && chmod 700 "$R" ||
+        die "gagal menyiapkan $R"
+    chmod 755 "$(dirname "$R")" 2>/dev/null
+    export HOME=/home/senja USER=senja LOGNAME=senja SHELL=/bin/sh XDG_RUNTIME_DIR=$R WAYLAND_DISPLAY=wayland-0
+    export XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/share XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Senja
+    export DBUS_SESSION_BUS_ADDRESS=unix:path=$R/bus APPDIR=$pay
+    unset XAUTHORITY
+    # aplikasi X11 lewat Xwayland (seperti senja-app)
+    if [ -z "${DISPLAY:-}" ]; then
+        for x in /tmp/.X11-unix/X*; do
+            [ -S "$x" ] && { export DISPLAY=":${x##*/X}"; break; }
+        done
+    fi
+}
+
+exec_wrap() { # exec_wrap CMD...: root -> setuidgid senja CMD...; selain itu CMD... langsung
+    if [ "$(id -u)" = 0 ]; then
+        exec setuidgid senja "$@"
+    fi
+    exec "$@"
+}
+
+run_namespace() { # run_namespace TARGET [argumen...]: jalankan TARGET glibc lewat glibc-compat
+    # Sebagai root: tautkan glibc-compat ke path standar di rootfs tmpfs
+    # (sekali, idempoten) — binary glibc berjalan lewat PT_INTERP normal,
+    # termasuk entri skrip. Tanpa root: panggil loader compat eksplisit.
+    local target=$1
+    shift
+    if [ "$(id -u)" = 0 ]; then
+        [ -e /lib64 ] || [ -L /lib64 ] || ln -s "$GLIBC_DIR/lib64" /lib64 2>/dev/null
+        [ -e /usr/lib/x86_64-linux-gnu ] || [ -L /usr/lib/x86_64-linux-gnu ] || \
+            ln -s "$GLIBC_DIR/lib/x86_64-linux-gnu" /usr/lib/x86_64-linux-gnu 2>/dev/null
+        if [ -d "$GLIBC_DIR/usr/lib/locale" ] && [ ! -e /usr/lib/locale ] && [ ! -L /usr/lib/locale ]; then
+            ln -s "$GLIBC_DIR/usr/lib/locale" /usr/lib/locale 2>/dev/null
+        fi
+        exec setuidgid senja "$target" "$@"
+    fi
+    exec "$GLIBC_DIR/lib64/ld-linux-x86-64.so.2" \
+        --library-path "$GLIBC_DIR/lib/x86_64-linux-gnu:$GLIBC_DIR/lib64" "$target" "$@"
+}
+
+cmd_import() {
+    local file= id= entry=AppRun entry_given=0 replace=0 exists=0
+    local offout= off= probeout= mode= sha= desktop_src= f=
+    local skind= subk= stage= pay= srcabs= data= tok= execval= need= compat=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --id)    shift; [ $# -gt 0 ] || die "--id butuh nilai"; id=$1 ;;
+            --id=*)  id=${1#--id=} ;;
+            --entry)    shift; [ $# -gt 0 ] || die "--entry butuh nilai"; entry=$1; entry_given=1 ;;
+            --entry=*) entry=${1#--entry=}; entry_given=1 ;;
+            --replace) replace=1 ;;
+            --)
+                shift
+                while [ $# -gt 0 ]; do
+                    [ -z "$file" ] || die "pakai: senja-foreign import <file> [--id ID] [--entry RELPATH] [--replace]"
+                    file=$1; shift
+                done
+                break ;;
+            -*) die "opsi tidak dikenal: $1" ;;
+            *)
+                [ -z "$file" ] || die "pakai: senja-foreign import <file> [--id ID] [--entry RELPATH] [--replace]"
+                file=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$file" ] || die "pakai: senja-foreign import <file> [--id ID] [--entry RELPATH] [--replace]"
+    [ -f "$file" ] || die "berkas tidak ditemukan: $file"
+    valid_entry "$entry" || die "entry tidak valid: $entry"
+    if [ -n "$id" ]; then
+        valid_id "$id" || die "id tidak valid: $id"
+    else
+        id=$(derive_id "$file") || die "tidak bisa menurunkan id dari nama berkas: ${file##*/}"
+    fi
+    if [ -e "$STORE/db/$id/manifest" ] || [ -e "$STORE/$id.appimage" ] || [ -d "$STORE/db/$id" ] || [ -d "$STORE/payload/$id" ]; then
+        exists=1
+        [ "$replace" = 1 ] || die "sudah ada: $id (pakai --replace untuk menimpa)"
+    fi
+    # dispatch berdasarkan sufiks berkas sumber; selain itu jalur AppImage lama
+    case "$file" in
+        *.deb)                 skind=dir; subk=deb ;;
+        *.tar.xz|*.txz)        skind=dir; subk=tarxz ;;
+        *.tar.gz|*.tgz)        skind=dir; subk=targz ;;
+        *.tar.bz2)             skind=dir; subk=tarbz2 ;;
+        *.tar)                 skind=dir; subk=tar ;;
+        *)                     skind=appimage; subk=appimage ;;
+    esac
+    # validasi sumber sebelum --replace membuang impor lama (perilaku semula)
+    if [ "$skind" = dir ]; then
+        sha=$(sha256sum "$file" | cut -d' ' -f1)
+        [ -n "$sha" ] || die "gagal menghitung sha256 untuk $id"
+    else
+        offout=$(senja-elfprobe offset "$file") || die "senja-elfprobe gagal membaca offset $file"
+        off=$(printf '%s\n' "$offout" | sed -n 's/^offset=//p' | head -n 1)
+        case "$off" in
+            ''|*[!0-9]*) die "offset tidak valid dari senja-elfprobe: $offout" ;;
+        esac
+    fi
+    [ "$exists" = 0 ] || drop_id "$id"
+    mkdir -p "$STORE/db" || die "gagal membuat direktori di $STORE"
+    chmod 755 "$STORE" 2>/dev/null
+    rm -rf "$STORE/db/$id.new" "$STORE/.stage-$id"
+    case "$file" in /*) srcabs=$file ;; *) srcabs=$PWD/$file ;; esac
+    if [ "$skind" = dir ]; then
+        # --- payload dir dari .deb / arsip tar: ekstrak ke staging ---
+        stage=$STORE/.stage-$id
+        pay=$stage/payload
+        mkdir -p "$pay" || fail_import "$id" "gagal membuat $stage"
+        if [ "$subk" = deb ]; then
+            command -v ar >/dev/null 2>&1 ||
+                fail_import "$id" 'ar tidak ada (pasang binutils?)'
+            # control.tar.* dan skrip maintainer sengaja diabaikan: yang dipakai
+            # hanya data.tar.* (isi payload) untuk payload dir ini.
+            (cd "$stage" && ar x "$srcabs") ||
+                fail_import "$id" "gagal ekstrak .deb $id"
+            data=
+            for f in "$stage"/data.tar.xz "$stage"/data.tar.gz "$stage"/data.tar.bz2 "$stage"/data.tar; do
+                [ -f "$f" ] && { data=$f; break; }
+            done
+            [ -n "$data" ] || fail_import "$id" "data.tar.* tidak ditemukan di .deb $id"
+            untar_payload "$data" "$pay" ||
+                fail_import "$id" "gagal ekstrak data .deb $id"
+        else
+            untar_payload "$srcabs" "$pay" ||
+                fail_import "$id" "gagal ekstrak arsip $id"
+        fi
+        find "$pay" -perm /6000 -exec chmod ug-s {} + 2>/dev/null; true
+        # resolusi entry bila --entry tidak diberikan: AppRun bila ada,
+        # selain itu Exec= dari .desktop payload
+        if [ "$entry_given" = 0 ]; then
+            if [ -e "$pay/AppRun" ]; then
+                entry=AppRun
+            else
+                desktop_src=$(find_desktop "$pay")
+                execval=
+                [ -n "$desktop_src" ] && execval=$(sed -n 's/^Exec=//p' "$desktop_src" | head -n 1)
+                tok=$(printf '%s\n' "$execval" | awk '{print $1}')
+                tok=${tok#\"}; tok=${tok#\'}; tok=${tok%\"}; tok=${tok%\'}
+                tok=$(printf '%s\n' "$tok" | sed 's/%.*//')
+                [ -n "$tok" ] || fail_import "$id" "entry tidak ditemukan di payload $id (pakai --entry)"
+                case "$tok" in
+                    */*)
+                        entry=${tok#/}
+                        case "$entry" in ./*) entry=${entry#./} ;; esac
+                        ;;
+                    *)
+                        if [ -e "$pay/usr/bin/$tok" ]; then
+                            entry="usr/bin/$tok"
+                        elif [ -e "$pay/bin/$tok" ]; then
+                            entry="bin/$tok"
+                        else
+                            entry=$tok
+                        fi
+                        ;;
+                esac
+                valid_entry "$entry" || fail_import "$id" "entry tidak valid di payload $id: $entry"
+                [ -e "$pay/$entry" ] || fail_import "$id" "entry dari Exec= tidak ditemukan di payload $id: $entry"
+            fi
+        fi
+        off=0
+    else
+        # --- AppImage: salin lalu mount squashfs (jalur semula) ---
+        mkdir -p "$STORE/mnt/$id" || die "gagal membuat direktori di $STORE"
+        cp "$file" "$STORE/$id.appimage.new" || die "gagal menyalin $file"
+        sync
+        mv "$STORE/$id.appimage.new" "$STORE/$id.appimage" || die "gagal menyimpan $file"
+        if mount_id "$id" "$off" 2>/dev/null; then
+            pay=$STORE/mnt/$id
+        elif command -v unsquashfs >/dev/null 2>&1; then
+            # mount gagal: ekstrak squashfs ke staging sebagai payload dir
+            # (kind=dir, offset tetap dicatat; berkas .appimage dibuang)
+            stage=$STORE/.stage-$id
+            pay=$stage/payload
+            mkdir -p "$pay" || fail_import "$id" "gagal membuat $stage"
+            unsquashfs -quiet -offset "$off" -dest "$pay" "$STORE/$id.appimage" ||
+                fail_import "$id" "gagal ekstrak AppImage $id (unsquashfs)"
+            find "$pay" -perm /6000 -exec chmod ug-s {} + 2>/dev/null; true
+            sha=$(sha256sum "$STORE/$id.appimage" | cut -d' ' -f1)
+            [ -n "$sha" ] || fail_import "$id" "gagal menghitung sha256 untuk $id"
+            rm -f "$STORE/$id.appimage"
+            rmdir "$STORE/mnt/$id" 2>/dev/null
+            skind=dir
+        else
+            rmdir "$STORE/mnt/$id" 2>/dev/null; rm -f "$STORE/$id.appimage"; die 'gagal mount AppImage (offset loop tidak didukung?)'
+        fi
+    fi
+    probeout=$(senja-elfprobe probe "$pay" "$entry") ||
+        fail_import "$id" "probe payload gagal untuk $id"
+    mode=$(printf '%s\n' "$probeout" | sed -n 's/^mode=//p' | head -n 1)
+    [ -n "$mode" ] || fail_import "$id" "probe payload gagal (mode tidak ditemukan); tidak diimpor"
+    need=$(glibc_need "$pay" "$entry")
+    case "$mode" in
+        direct|bundled) ;;
+        namespace)
+            # namespace hanya diterima bila glibc-compat terpasang dan cukup
+            compat=$(compat_ver)
+            if [ -z "$compat" ] || ! ver_ok "$need"; then
+                fail_import "$id" "glibc >= $need dibutuhkan; tersedia ${compat:-tidak ada} (pasang glibc-compat); tidak diimpor"
+            fi
+            ;;
+        *) fail_import "$id" "mode $mode tidak didukung; tidak diimpor" ;;
+    esac
+    [ -x "$pay/$entry" ] || fail_import "$id" "entry tidak dapat dijalankan: $entry"
+    if [ "$skind" = dir ]; then
+        # payload staging -> lokasi permanen (satu filesystem $STORE: atomik)
+        mkdir -p "$STORE/payload" || fail_import "$id" "gagal membuat $STORE/payload"
+        mv "$pay" "$STORE/payload/$id" ||
+            fail_import "$id" "gagal menyimpan payload $id"
+        rm -rf "$stage"
+        pay=$STORE/payload/$id
+    fi
+    desktop_src=$(find_desktop "$pay")
+    mkdir -p "$STORE/db/$id.new" || fail_import "$id" "gagal membuat $STORE/db/$id.new"
+    make_desktop "$id" "$STORE/db/$id.new/desktop" "$pay" "$desktop_src" ||
+        fail_import "$id" "gagal menulis berkas desktop untuk $id"
+    if [ "$skind" = appimage ]; then
+        sha=$(sha256sum "$STORE/$id.appimage" | cut -d' ' -f1)
+        [ -n "$sha" ] || fail_import "$id" "gagal menghitung sha256 untuk $id"
+    fi
+    printf 'id=%s\nfile=%s\nsha256=%s\noffset=%s\nmode=%s\nentry=%s\nkind=%s\nglibc=%s\n' \
+        "$id" "${file##*/}" "$sha" "$off" "$mode" "$entry" "$skind" "$need" > "$STORE/db/$id.new/manifest" ||
+        fail_import "$id" "gagal menulis manifest untuk $id"
+    mv "$STORE/db/$id.new" "$STORE/db/$id" || fail_import "$id" "gagal memasang $id"
+    mkdir -p "$APPS_DIR" || die "gagal membuat $APPS_DIR"
+    cp "$STORE/db/$id/desktop" "$APPS_DIR/senja-foreign-$id.desktop" ||
+        die "gagal menulis menu untuk $id"
+    chmod 644 "$APPS_DIR/senja-foreign-$id.desktop" 2>/dev/null
+    echo "terpasang: $id ($mode)"
+}
+
+cmd_run() {
+    local id=$1 entry= target= uid= gid= R= x= off= pay= kind= mode= need= compat=
+    local nargs= idx= seendd= curarg=
+    shift
+    # Buang token kode-Desktop utuh %i/%c/%k/%t dari argumen (launcher bisa
+    # menyisipkannya mentah); token lain termasuk %F/%U/%f/%u dibiarkan.
+    # Penyaringan berhenti setelah token "--". Rotasi "set --" menjaga
+    # batas dan kutip argumen persis, termasuk argumen kosong.
+    nargs=$#; idx=0; seendd=0
+    while [ "$idx" -lt "$nargs" ]; do
+        curarg=$1; shift
+        idx=$((idx + 1))
+        if [ "$seendd" = 0 ]; then
+            case "$curarg" in
+                --) seendd=1 ;;
+                %i|%c|%k|%t) continue ;;
+            esac
+        fi
+        set -- "$@" "$curarg"
+    done
+    valid_id "$id" || die "id tidak valid: $id"
+    [ -f "$STORE/db/$id/manifest" ] || die "tidak terpasang: $id"
+    entry=$(mfield entry "$id")
+    valid_entry "$entry" || die "entry tidak valid di manifest $id: $entry"
+    kind=$(kind_of "$id")
+    mode=$(mfield mode "$id")
+    pay=$(paydir "$id")
+    if [ "$kind" = appimage ]; then
+        if ! mountpoint -q "$STORE/mnt/$id" 2>/dev/null; then
+            off=$(mfield offset "$id")
+            case "$off" in
+                ''|*[!0-9]*) die "offset tidak valid di manifest $id" ;;
+            esac
+            mkdir -p "$STORE/mnt/$id"
+            mount_id "$id" "$off" 2>/dev/null || die "gagal mount $id"
+        fi
+    else
+        [ -d "$pay" ] || die "payload tidak ditemukan: $id"
+    fi
+    target=$pay/$entry
+    [ -x "$target" ] || die "entry tidak dapat dijalankan: $entry"
+    if [ "$mode" = namespace ]; then
+        need=$(mfield glibc "$id")
+        case "$need" in '') need=none ;; esac
+        compat=$(compat_ver)
+        if [ -z "$compat" ] || ! ver_ok "$need"; then
+            die "glibc >= $need dibutuhkan; tersedia ${compat:-tidak ada} (pasang glibc-compat)"
+        fi
+        [ -x "$GLIBC_DIR/lib64/ld-linux-x86-64.so.2" ] || die 'glibc-compat tidak lengkap (loader tidak ada)'
+    fi
+    if [ "$(id -u)" = 0 ]; then
+        uid=$(id -u senja 2>/dev/null) || die "user senja tidak ada"
+        gid=$(id -g senja 2>/dev/null) || die "user senja tidak ada"
+        setup_senja_env
+        cd /home/senja || die "tidak bisa masuk /home/senja"
+        if [ "$mode" = namespace ]; then
+            run_namespace "$target" "$@"
+        fi
+        exec setuidgid senja "$target" "$@"
+    fi
+    R=${XDG_RUNTIME_DIR:-}
+    cd "$HOME" 2>/dev/null
+    if [ "$mode" = namespace ]; then
+        run_namespace "$target" "$@"
+    fi
+    exec "$target" "$@"
+}
+
+export_cleanup() { # export_cleanup: bereskan staging ekspor (stage/tmp scope dinamis pemanggil)
+    [ -n "${stage:-}" ] && rm -rf "$stage" "$stage.sqfs" 2>/dev/null
+    [ -n "${tmp:-}" ] && rm -f "$tmp" 2>/dev/null
+    return 0
+}
+
+export_die() { # export_die PESAN: bereskan staging ekspor lalu die
+    export_cleanup
+    die "$1"
+}
+
+cmd_export() {
+    local id= out= bundle=0
+    local entry= kind= pay= stage= tmp= off=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --bundle-glibc) bundle=1 ;;
+            -*) die "opsi tidak dikenal: $1" ;;
+            *)
+                if [ -z "$id" ]; then
+                    id=$1
+                elif [ -z "$out" ]; then
+                    out=$1
+                else
+                    die "pakai: senja-foreign export <id> <out.AppImage> [--bundle-glibc]"
+                fi ;;
+        esac
+        shift
+    done
+    [ -n "$id" ] && [ -n "$out" ] ||
+        die "pakai: senja-foreign export <id> <out.AppImage> [--bundle-glibc]"
+    valid_id "$id" || die "id tidak valid: $id"
+    [ -f "$STORE/db/$id/manifest" ] || die "tidak terpasang: $id"
+    if { [ -e "$out" ] || [ -L "$out" ]; } && [ ! -f "$out" ]; then
+        die "bukan berkas biasa: $out"
+    fi
+    kind=$(kind_of "$id")
+    if [ "$kind" = appimage ] && [ "$bundle" = 0 ]; then
+        # berkas tersimpan sudah AppImage utuh: salin apa adanya
+        [ -f "$STORE/$id.appimage" ] || die "berkas AppImage tidak ditemukan: $id"
+        cp "$STORE/$id.appimage" "$out" || die "gagal mengekspor $id ke $out"
+        chmod +x "$out" || die "gagal mengekspor $id ke $out"
+        echo "terekspor: $out"
+        return 0
+    fi
+    # payload dir (atau appimage dengan --bundle-glibc): bangun AppImage baru
+    command -v mksquashfs >/dev/null 2>&1 ||
+        die 'mksquashfs tidak ada (spk install squashfs-tools)'
+    [ -f "$APPIMAGE_RUNTIME" ] || die 'runtime AppImage tidak ada'
+    entry=$(mfield entry "$id")
+    valid_entry "$entry" || die "entry tidak valid di manifest $id: $entry"
+    pay=$(paydir "$id")
+    if [ "$kind" = appimage ]; then
+        if ! mountpoint -q "$STORE/mnt/$id" 2>/dev/null; then
+            off=$(mfield offset "$id")
+            case "$off" in
+                ''|*[!0-9]*) die "offset tidak valid di manifest $id" ;;
+            esac
+            mkdir -p "$STORE/mnt/$id"
+            mount_id "$id" "$off" 2>/dev/null || die "gagal mount $id"
+        fi
+    else
+        [ -d "$pay" ] || die "payload tidak ditemukan: $id"
+    fi
+    stage=$STORE/.export-$id
+    tmp=$out.new.$$
+    rm -rf "$stage" "$stage.sqfs"; rm -f "$tmp"
+    mkdir -p "$stage" || export_die "gagal membuat $stage"
+    cp -a "$pay/." "$stage/." || export_die "gagal menyalin payload $id"
+    if [ "$bundle" = 1 ]; then
+        { [ -d "$GLIBC_DIR/lib64" ] && [ -d "$GLIBC_DIR/lib/x86_64-linux-gnu" ]; } ||
+            export_die 'glibc-compat tidak ada (pasang glibc-compat)'
+        mkdir -p "$stage/lib/foreign-glibc/lib64" "$stage/lib/foreign-glibc/lib/x86_64-linux-gnu" ||
+            export_die "gagal membuat direktori glibc untuk $id"
+        cp -a "$GLIBC_DIR/lib64/." "$stage/lib/foreign-glibc/lib64/" ||
+            export_die "gagal menyalin glibc-compat untuk $id"
+        cp -a "$GLIBC_DIR/lib/x86_64-linux-gnu/." "$stage/lib/foreign-glibc/lib/x86_64-linux-gnu/" ||
+            export_die "gagal menyalin glibc-compat untuk $id"
+    fi
+    if [ "$entry" != AppRun ]; then
+        case "$entry" in
+            *'"'*|*'$'*|*'`'*|*\\*) export_die "entry tidak aman untuk AppRun: $entry" ;;
+        esac
+        if [ ! -e "$stage/$entry" ] && [ ! -L "$stage/$entry" ]; then
+            export_die "entry tidak ditemukan di payload $id: $entry"
+        fi
+        if [ "$bundle" = 1 ]; then
+            printf '#!/bin/sh\nexec "$APPDIR/lib/foreign-glibc/lib64/ld-linux-x86-64.so.2" --library-path "$APPDIR/lib/foreign-glibc/lib/x86_64-linux-gnu:$APPDIR/lib/foreign-glibc/lib64" "$APPDIR/%s" "$@"\n' "$entry" > "$stage/AppRun" ||
+                export_die "gagal menulis AppRun untuk $id"
+        else
+            printf '#!/bin/sh\nexec "$APPDIR/%s" "$@"\n' "$entry" > "$stage/AppRun" ||
+                export_die "gagal menulis AppRun untuk $id"
+        fi
+        chmod +x "$stage/AppRun" || export_die "gagal menulis AppRun untuk $id"
+    elif [ ! -f "$stage/AppRun" ]; then
+        export_die "AppRun tidak ditemukan di payload $id"
+    fi
+    mksquashfs "$stage" "$stage.sqfs" -quiet -noappend -comp gzip ||
+        export_die "gagal membuat squashfs untuk $id"
+    cat "$APPIMAGE_RUNTIME" "$stage.sqfs" > "$tmp" ||
+        export_die "gagal mengekspor $id ke $out"
+    chmod +x "$tmp" || export_die "gagal mengekspor $id ke $out"
+    mv "$tmp" "$out" || export_die "gagal mengekspor $id ke $out"
+    export_cleanup
+    echo "terekspor: $out"
+}
+
+cmd_remove() {
+    local id=$1
+    valid_id "$id" || die "id tidak valid: $id"
+    [ -f "$STORE/db/$id/manifest" ] || die "tidak terpasang: $id"
+    drop_id "$id"
+    echo "dihapus: $id"
+}
+
+cmd_list() {
+    [ -d "$STORE/db" ] || return 0
+    local mf= id= mode= file=
+    for mf in "$STORE/db"/*/manifest; do
+        [ -f "$mf" ] || continue
+        id=${mf%/manifest}; id=${id##*/}
+        mode=$(sed -n 's/^mode=//p' "$mf" | head -n 1)
+        file=$(sed -n 's/^file=//p' "$mf" | head -n 1)
+        printf '%s %s %s\n' "$id" "$mode" "$file"
+    done
+}
+
+cmd_boot() { # dipanggil rcS: pasang kembali semua AppImage terimpor; gagal = warn, lanjut
+    [ -d "$STORE/db" ] || return 0
+    local mf= id= mode= off= kind= pay=
+    for mf in "$STORE/db"/*/manifest; do
+        [ -f "$mf" ] || continue
+        id=${mf%/manifest}; id=${id##*/}
+        valid_id "$id" || { warn "id tidak valid, dilewati: $id"; continue; }
+        mode=$(mfield mode "$id")
+        case "$mode" in
+            direct|bundled|namespace) ;;
+            *) warn "mode $mode untuk $id tidak didukung, dilewati"; continue ;;
+        esac
+        kind=$(kind_of "$id")
+        pay=$(paydir "$id")
+        if [ "$kind" = dir ]; then
+            # payload dir tidak perlu mount; hanya regenerasi berkas menu
+            [ -d "$pay" ] || { warn "payload $id tidak ditemukan, dilewati"; continue; }
+        elif ! mountpoint -q "$STORE/mnt/$id" 2>/dev/null; then
+            off=$(mfield offset "$id")
+            case "$off" in
+                ''|*[!0-9]*) warn "offset tidak valid untuk $id, dilewati"; continue ;;
+            esac
+            mkdir -p "$STORE/mnt/$id"
+            mount_id "$id" "$off" 2>/dev/null || { warn "gagal mount $id, dilewati"; continue; }
+        fi
+        mkdir -p "$APPS_DIR" 2>/dev/null
+        if [ ! -f "$STORE/db/$id/desktop" ]; then
+            make_desktop "$id" "$STORE/db/$id/desktop" "$pay" "" 2>/dev/null ||
+                warn "gagal menulis berkas desktop untuk $id"
+        fi
+        if [ -f "$STORE/db/$id/desktop" ]; then
+            cp "$STORE/db/$id/desktop" "$APPS_DIR/senja-foreign-$id.desktop" 2>/dev/null ||
+                warn "gagal menulis menu untuk $id"
+            chmod 644 "$APPS_DIR/senja-foreign-$id.desktop" 2>/dev/null
+        fi
+    done
+    return 0
+}
+
+umask 022
+STORE=${SENJA_FOREIGN_ROOT:-/mnt/data/foreign}
+APPS_DIR=${SENJA_FOREIGN_APPS:-/usr/share/applications}
+GLIBC_DIR=${SENJA_GLIBC_COMPAT:-/usr/foreign/glibc}
+APPIMAGE_RUNTIME=${SENJA_APPIMAGE_RUNTIME:-/usr/share/senja/appimage-runtime}
+
+c=${1:-}
+case "$c" in
+    ''|help|-h|--help) usage; exit 0 ;;
+esac
+
+if [ -z "${SENJA_FOREIGN_ROOT:-}" ]; then
+    mountpoint -q /mnt/data 2>/dev/null || die 'SENJA_DATA tidak terpasang'
+fi
+
+[ $# -gt 0 ] && shift
+case "$c" in
+    import) cmd_import "$@" ;;
+    run)    [ $# -gt 0 ] || die "pakai: senja-foreign run <id> [argumen...]"; cmd_run "$@" ;;
+    remove) [ $# -gt 0 ] || die "pakai: senja-foreign remove <id>"; cmd_remove "$1" ;;
+    list)   cmd_list ;;
+    boot)   cmd_boot ;;
+    export) [ $# -gt 0 ] || die "pakai: senja-foreign export <id> <out.AppImage> [--bundle-glibc]"; cmd_export "$@" ;;
+    *)      die "perintah tidak dikenal: $c (lihat: senja-foreign help)" ;;
+esac

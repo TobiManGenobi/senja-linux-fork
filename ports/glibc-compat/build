@@ -1,0 +1,29 @@
+name=glibc-compat version=2.36-9+deb12u14
+desc="Runtime glibc untuk aplikasi asing (AppImage/program glibc): loader + library di /usr/foreign/glibc"
+license="GPL-2.0-or-later AND LGPL-2.1-or-later"
+# url/sha256/version harus sama dengan GLIBC_DEB_* di build/versions.sh
+url=https://deb.debian.org/debian/pool/main/g/glibc/libc6_${version}_amd64.deb
+sha256=ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf
+srcfile=libc6_${version}_amd64.deb
+# runtime asing: jangan ikut ke sysroot musl (paket lain tidak boleh menaut ke glibc ini)
+nosysroot=1
+build() {
+    # .deb bukan tarball: ports.sh menyalinnya ke $S begitu saja, bongkar di sini
+    # (container build Debian, dpkg-deb tersedia)
+    local P=$PKG/usr/foreign/glibc R=$S/.root
+    dpkg-deb -x "$S/$srcfile" "$R"
+    install -d "$P/lib64" "$P/lib/x86_64-linux-gnu"
+    # lib64/ld-linux-x86-64.so.2 di .deb hanya symlink absolut ke /lib/x86_64-linux-gnu/...:
+    # mengikuti symlink itu akan menyalin loader milik host, bukan dari .deb yang dipatok.
+    # Salin berkas asli loader di lib/ (isi symlink-nya di dalam .deb) ke lib64/.
+    install -m755 "$R/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" "$P/lib64/ld-linux-x86-64.so.2"
+    cp -a "$R/lib/x86_64-linux-gnu/." "$P/lib/x86_64-linux-gnu/"
+    # libc6 tidak membawa locale (itu paket locales); salin bila suatu saat ada
+    if [ -d "$R/usr/lib/locale" ]; then
+        install -d "$P/usr/lib"
+        cp -a "$R/usr/lib/locale" "$P/usr/lib/"
+    fi
+    install -Dm644 "$R/usr/share/doc/libc6/copyright" "$PKG/usr/share/licenses/glibc-compat/copyright"
+    # VERSION: versi glibc saja, tanpa sufiks Debian (2.36-9+deb12u14 -> 2.36)
+    printf '%s\n' "${version%%-*}" > "$P/VERSION"
+}

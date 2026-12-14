@@ -1,0 +1,14 @@
+name=squashfs-tools version=4.7.5
+desc="Tool squashfs (mksquashfs + unsquashfs, gzip saja)"
+license=GPL-2.0-or-later
+url=https://github.com/plougher/squashfs-tools/archive/refs/tags/$version.tar.gz
+sha256=547b7b7f4d2e44bf91b6fc554664850c69563701deab9fd9cd7e21f694c88ea6
+deps=zlib
+build() {
+    # gzip saja: hanya butuh zlib (deps di atas), tanpa xz/zstd/lzo/lz4/xattr
+    cd squashfs-tools
+    make -j"$JOBS" CONFIG=1 GZIP_SUPPORT=1 XZ_SUPPORT=0 ZSTD_SUPPORT=0 \
+        LZO_SUPPORT=0 LZ4_SUPPORT=0 XATTR_SUPPORT=0
+    install -Dm755 mksquashfs "$PKG/usr/bin/mksquashfs"
+    install -Dm755 unsquashfs "$PKG/usr/bin/unsquashfs"
+}

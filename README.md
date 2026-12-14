@@ -12,7 +12,7 @@ dibangun dari source upstream.
 | Kernel          | Linux 6.18 LTS (kernel.org), konfigurasi sendiri, tanpa modul |
 | libc            | musl 1.2.6                             |
 | Userland        | BusyBox 1.37 (statis)                  |
-| Desktop         | **Senja Desktop** (`desktop/`, ditulis dari nol dalam C) |
+| Desktop         | **Senja Desktop** (`desktop/`, ditulis dari nol dalam C dengan modul Rust di `tools-rs/`) |
 | Tool coding     | TinyCC, GNU make, Lua 5.4, MicroPython |
 | Font            | Inter + JetBrains Mono (OFL), di-subset |
 | Bootloader      | ISOLINUX (BIOS) + EFI stub kernel (UEFI) |
@@ -337,6 +337,44 @@ make publish-packages
 
 Kunci privat repo ada di `.keys/spk.key` (tidak ikut git). Simpan cadangannya:
 tanpa kunci itu paket baru tidak bisa diterima ISO yang sudah beredar.
+
+## Aplikasi asing (AppImage, .deb, .tar.*)
+
+`senja-foreign` menjalankan software dari luar repo `spk` — `.AppImage`,
+`.deb`, `.tar.xz`, `.tar.gz` — tanpa menyentuh repo bertanda tangan itu.
+Butuh partisi `SENJA_DATA` terpasang; simpanannya di `/mnt/data/foreign`,
+dan aplikasi terimpor muncul di **Aplikasi** (F4).
+
+```sh
+senja-foreign import <file> [--id ID] [--entry RELPATH] [--replace]
+senja-foreign run <id> [argumen...]
+senja-foreign list
+senja-foreign remove <id>
+senja-foreign export <id> <out.AppImage> [--bundle-glibc]  # AppImage portabel
+#                                 (butuh squashfs-tools; --bundle-glibc menanam glibc-compat)
+```
+
+Mode ditentukan `senja-elfprobe` dari entry payload:
+
+- `direct` — biner statis/musl, dijalankan langsung.
+- `bundled` — loader glibc dibawa payload sendiri, dijalankan langsung.
+- `namespace` — butuh glibc host: root menautkan library glibc 2.36
+  Debian dari `glibc-compat` ke path standar (`/lib64`, multiarch) di
+  rootfs tmpfs, lalu biner dijalankan lewat loader glibc normal.
+  Butuh `spk install glibc-compat`; versi glibc yang dibutuhkan payload
+  diverifikasi terhadap `glibc-compat` sebelum dijalankan.
+
+Semua payload berjalan sebagai user `senja`, tidak pernah root.
+
+Catatan keamanan:
+
+- Aplikasi asing **tidak ditandatangani** dan hidup di luar repo spk —
+  hanya impor berkas dari sumber yang Anda percaya.
+- `.deb`: hanya `data.tar.*` yang diekstrak; skrip maintainer tidak
+  pernah dijalankan. Bit setuid/setgid dicabut saat impor, dan AppImage
+  dipasang read-only `nosuid,nodev`.
+- Mount offset squashfs menunggu verifikasi QEMU: bila kernel menolak
+  mount loop ber-offset, impor AppImage akan gagal di titik itu.
 
 ## Menyimpan data
 

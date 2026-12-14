@@ -202,7 +202,7 @@ footer .wrap{display:flex;gap:24px;justify-content:space-between;flex-wrap:wrap}
     <div class="stats">
       <div><b>15 MB</b><span>minimal ISO image</span></div>
       <div><b>~27 MB</b><span>RAM at the desktop</span></div>
-      <div><b>~300 KB</b><span>the entire desktop</span></div>
+      <div><b>One binary</b><span>the entire desktop</span></div>
       <div><b>0</b><span>parent distros</span></div>
     </div>
   </div>
@@ -214,7 +214,7 @@ footer .wrap{display:flex;gap:24px;justify-content:space-between;flex-wrap:wrap}
   <div class="wrap">
     <div class="head">
       <h2>Small doesn't have to look small.</h2>
-      <p>Senja ("dusk" in Indonesian) ships a desktop written from scratch in C. It draws straight to the Linux framebuffer, with no X11, no Wayland and no toolkit. It still has rounded windows, soft shadows and a dock that magnifies under the pointer.</p>
+      <p>Senja ("dusk" in Indonesian) ships its own desktop written from scratch in C with Rust modules. Senja Desktop is a Wayland compositor and an X11 window manager for Xwayland, drawing primarily through DRM/KMS with vsync (framebuffer fallback). It still has rounded windows, soft shadows and a dock that magnifies under the pointer.</p>
     </div>
     <div class="grid">
       <div class="card"><div class="ic" style="background:rgba(139,92,246,.18)">{ }</div><h3>Code editor with F5 to run</h3><p>Syntax highlighting for C/C++, Python, JS/TS, Go, Rust, Lua, Shell, Makefile and Markdown. Undo/redo, search, auto-indent, bracket pairing and line moves. Press <kbd>F5</kbd> to save, compile and run.</p></div>
@@ -223,6 +223,7 @@ footer .wrap{display:flex;gap:24px;justify-content:space-between;flex-wrap:wrap}
       <div class="card"><div class="ic" style="background:rgba(80,200,160,.16)">⌕</div><h3>Spotlight-style search</h3><p><kbd>Alt</kbd>+<kbd>Space</kbd> finds apps and files, does arithmetic, and runs shell commands. <kbd>F4</kbd> shows every installed app on one screen. <kbd>Alt</kbd>+<kbd>Tab</kbd> switches between windows.</p></div>
       <div class="card"><div class="ic" style="background:rgba(100,160,255,.16)">◐</div><h3>Native drivers, tear-free</h3><p>Graphics (Intel, AMD, older NVIDIA), sound and Wi-Fi are detected at boot and their drivers load automatically. The desktop runs at your screen's native resolution, synced to vsync, and scales up on HiDPI screens. Light and dark themes included.</p></div>
       <div class="card"><div class="ic" style="background:rgba(255,255,255,.08)">⚡</div><h3>Runs entirely in RAM</h3><p>Kernel and root filesystem live in one file, so the whole system loads into memory and every app opens instantly. You can keep your files on a USB partition labelled <code>SENJA_DATA</code>.</p></div>
+      <div class="card"><div class="ic" style="background:rgba(250,204,21,.16)">▣</div><h3>Foreign apps welcome</h3><p>Import an <code>.AppImage</code>, <code>.deb</code> or tarball with <code>senja-foreign</code>. Payloads that need the host glibc run on the Debian glibc 2.36 libraries from <code>glibc-compat</code> linked into the standard loader paths — always as user <code>senja</code>, never root.</p></div>
     </div>
   </div>
 </section>
@@ -357,7 +358,7 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
   <div class="wrap">
     <div class="head">
       <h2>Under the hood</h2>
-      <p>No parent distro and no package repository. A set of build scripts fetches upstream sources from their official sites and compiles everything in a clean container.</p>
+      <p>No parent distro. Software beyond the base system comes from the signed <code>spk</code> package repository (ed25519 signatures, SHA-256 checksums). A set of build scripts fetches upstream sources from their official sites and compiles everything in a clean container.</p>
     </div>
     <div class="tbl">
       <table>
@@ -366,7 +367,7 @@ bdde142d8fd03ab212f524bb5d33c691d7a91985269a181fa2e80c3146faf7f5  senja-linux-0.
           <tr><td>Kernel</td><td>Linux 6.18 LTS with a custom minimal config. The root filesystem is embedded as an initramfs, and drivers for real hardware (GPU, sound, Wi-Fi) are loadable modules in the driver pack. One file boots via BIOS (ISOLINUX) or UEFI (EFI stub).</td></tr>
           <tr><td>C library</td><td>musl 1.2.6</td></tr>
           <tr><td>Userland</td><td>BusyBox 1.37, statically linked (shell, coreutils, networking, <code>vi</code>, …)</td></tr>
-          <tr><td>Desktop</td><td>Senja Desktop: window manager, compositor, terminal, editor, file manager, activity monitor and settings in one ~300&nbsp;KB static binary. It uses the Linux framebuffer and evdev directly.</td></tr>
+          <tr><td>Desktop</td><td>Senja Desktop: window manager, Wayland compositor, terminal, editor, file manager, activity monitor and settings in one static binary (C with Rust modules in <code>tools-rs/</code>). It draws through DRM/KMS (framebuffer fallback) and reads input via evdev.</td></tr>
           <tr><td>Dev tools</td><td>TinyCC (C compiler), GNU make 4.4, Lua 5.4, MicroPython 1.29</td></tr>
           <tr><td>Fonts</td><td>Inter and JetBrains Mono (SIL OFL), subset to keep them small</td></tr>
           <tr><td>Graphics</td><td>DRM/KMS with page flipping on vsync. Native drivers for Intel (i915, xe), AMD (amdgpu, radeon) and NVIDIA up to GTX 10-series (nouveau) are loaded automatically by PCI ID from a compressed driver pack that holds only the firmware those drivers need. VM drivers (bochs, virtio-gpu, VMware) are built in, and the firmware framebuffer is the fallback.</td></tr>
