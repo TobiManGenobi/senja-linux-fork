@@ -5,6 +5,7 @@
 #   senja-install --list          tampilkan disk yang bisa dipakai
 #   senja-install /dev/X          pakai seluruh disk X (ISINYA DIHAPUS)
 #   senja-install --beside /dev/X pasang berdampingan dengan Windows di disk X
+#   senja-install --restore /dev/X pulihkan cadangan tabel partisi ke disk X
 #
 # Seluruh disk: dua partisi baru (GPT)
 #   SENJA_BOOT  512 MB FAT32: kernel Senja (\EFI\BOOT\BOOTX64.EFI) + paket driver
@@ -15,7 +16,7 @@
 # Menyala lewat UEFI (matikan Secure Boot). Pembaruan selanjutnya cukup dengan: senja-update
 BOOT_MB=512
 MIN_MB=4096           # SENJA_DATA terkecil di samping Windows
-W=/tmp/senja-install
+W=$(mktemp -d /tmp/senja-install.XXXXXX)
 
 B=$(printf '\033[1m'); G=$(printf '\033[32m'); Y=$(printf '\033[33m'); R=$(printf '\033[31m'); N=$(printf '\033[0m')
 [ -t 1 ] || { B= G= Y= R= N=; }
@@ -25,8 +26,19 @@ ask()  { printf '%s ' "$1"; read -r REPLY || REPLY=; }
 cleanup() {
     umount $W/boot 2>/dev/null; umount $W/data 2>/dev/null; umount $W/esp 2>/dev/null
     [ -n "${MEDIA_TMP:-}" ] && umount $W/media 2>/dev/null
-    rm -f $W/gpt-*.bin
-    rmdir $W/boot $W/data $W/media $W/esp $W 2>/dev/null
+    rm -f $W/gpt-*.bin $W/tar.rc
+    [ -n "${W:-}" ] && rm -rf "$W"
+}
+
+# salin isi SENJA_DATA: status tar PENGIRIM juga harus diperiksa
+# (di POSIX sh status pipeline = status tar penerima, jadi pengirim menulis rc ke berkas)
+copy_data() { # copy_data SUMBER TUJUAN [opsi tar...]
+    src=$1 dst=$2; shift 2
+    mkdir -p "$W"
+    rc=$W/tar.rc; rm -f "$rc"
+    ( cd "$src" && tar -cf - "$@" . ; echo $? > "$rc" ) | ( cd "$dst" && tar -xpf - ) || return 1
+    [ "$(cat "$rc" 2>/dev/null)" = 0 ] || return 1
+    return 0
 }
 
 # disk induk dari sebuah partisi: /dev/nvme0n1p2 -> nvme0n1, /dev/sdb -> sdb
@@ -36,6 +48,7 @@ disk_of() {
     else echo "$d"; fi
 }
 gb()   { awk -v s="$1" 'BEGIN { printf "%.1f GB", s * 512 / 1e9 }'; }
+lbs_of() { l=$(cat /sys/block/$1/queue/logical_block_size 2>/dev/null); case "$l" in ''|*[!0-9]*) echo 512;; *) echo "$l";; esac; }
 model() {
     m=$(cat "/sys/block/$1/device/model" 2>/dev/null | sed 's/ *$//')
     [ -n "$m" ] || m=$(cat "/sys/block/$1/device/name" 2>/dev/null)
@@ -45,7 +58,10 @@ model() {
 }
 media_disk() {
     m=$(sed -n 's/^media: \(\/dev\/[^ ]*\).*/\1/p' /run/senja-hw.log 2>/dev/null)
-    [ -n "$m" ] && disk_of "$m"
+    [ -n "$m" ] && { disk_of "$m"; return; }
+    # baris log bisa tidak ada: cari perangkat yang terpasang di /mnt/media
+    m=$(awk '$2 == "/mnt/media" { print $1; exit }' /proc/mounts 2>/dev/null)
+    case "$m" in /dev/*) disk_of "$m" ;; esac
 }
 busy() { grep -q "^/dev/$1" /proc/mounts || swapon -s 2>/dev/null | grep -q "^/dev/$1"; }
 
@@ -57,6 +73,13 @@ candidates() {
         case "$d" in loop*|ram*|zram*|sr*|dm-*|md*|nbd*|mmcblk*boot*|mmcblk*rpmb) continue ;; esac
         [ "$d" = "$md" ] && continue
         sz=$(cat "$s/size" 2>/dev/null); [ "${sz:-0}" -ge 8000000 ] || continue
+        # disk boot Senja sendiri (partisi berlabel SENJA_BOOT) tidak boleh dipilih
+        bootdisk=
+        for p in /sys/block/$d/$d*; do
+            [ -e "$p/partition" ] || continue
+            [ "$(blkid -s LABEL -o value "/dev/${p##*/}" 2>/dev/null)" = SENJA_BOOT ] && bootdisk=1
+        done
+        [ -n "$bootdisk" ] && continue
         echo "$d"
     done
 }
@@ -102,6 +125,12 @@ install_to() {
     [ -b "/dev/$d" ] || die "/dev/$d bukan disk"
     candidates | grep -qx "$d" || die "/dev/$d tidak bisa dipakai (media boot Senja, CD, atau kurang dari 4 GB)"
     busy "$d" && die "/dev/$d sedang dipakai (terpasang/di-mount). Disk berisi SENJA_DATA yang aktif tidak bisa ditimpa."
+    if [ ! -d /sys/firmware/efi ]; then
+        echo "${Y}Catatan:${N} PC ini sekarang menyala dalam mode BIOS/Legacy. Disk hasil install
+         hanya menyala lewat UEFI: aktifkan UEFI di pengaturan BIOS."
+        ask "Lanjutkan? [y/N]"
+        case "$REPLY" in y|Y|ya|Ya) ;; *) die "dibatalkan, disk tidak diubah" ;; esac
+    fi
     find_sources
 
     echo
@@ -141,13 +170,13 @@ install_to() {
     mkdir -p $W/boot/EFI/BOOT $W/boot/senja
     cp "$K" $W/boot/EFI/BOOT/BOOTX64.EFI.new && mv $W/boot/EFI/BOOT/BOOTX64.EFI.new $W/boot/EFI/BOOT/BOOTX64.EFI ||
         die "gagal menyalin kernel"
-    [ -n "$DRV" ] && { cp "$DRV" $W/boot/senja/drivers.sqfs || die "gagal menyalin paket driver"; }
+    [ -n "$DRV" ] && { cp "$DRV" $W/boot/senja/drivers.sqfs.new && mv $W/boot/senja/drivers.sqfs.new $W/boot/senja/drivers.sqfs || die "gagal menyalin paket driver"; }
     cp /etc/os-release $W/boot/senja/os-release
     printf 'Senja Linux - terpasang %s dari %s\n' "$(date '+%F %T')" "$K" > $W/boot/senja/INSTALL.txt
     mount ${p}2 $W/data || die "gagal memasang ${p}2"
     if [ -n "$COPY" ]; then
         msg "menyalin isi SENJA_DATA (bisa beberapa menit)"
-        (cd /mnt/data && tar -cf - --exclude=./lost+found .) | (cd $W/data && tar -xpf -) ||
+        copy_data /mnt/data $W/data --exclude=./lost+found ||
             die "gagal menyalin isi SENJA_DATA"
     fi
     copy_bundle $W/data || die "gagal menyalin paket bawaan"
@@ -162,8 +191,6 @@ install_to() {
     echo "  2. Nyalakan PC. Bila Senja tidak langsung menyala, buka menu boot (F12/F11/Esc)"
     echo "     atau pengaturan BIOS, lalu pilih disk ini (\"UEFI OS\" / nama disk)."
     echo "  3. Secure Boot harus dimatikan."
-    [ -d /sys/firmware/efi ] || echo "${Y}Catatan:${N} PC ini sekarang menyala dalam mode BIOS/Legacy. Disk hasil install
-         hanya menyala lewat UEFI: aktifkan UEFI di pengaturan BIOS."
     if mountpoint -q /mnt/data 2>/dev/null; then
         echo "  SENJA_DATA lama ($(grep ' /mnt/data ' /proc/mounts | cut -d' ' -f1)) tidak diubah. Bila tetap tercolok,"
         echo "  Senja memakai SENJA_DATA di disk yang sama dengan sistemnya."
@@ -234,13 +261,22 @@ install_beside() {
     echo "$info" | awk '$1 == "part" { printf "    partisi %-3s %9.1f GB  %-12s %s\n", $2, $3 / 1024, $4, $5 }'
     echo "    ruang kosong terbesar: $(awk -v m="$free" 'BEGIN { printf "%.1f GB", m / 1024 }')"
     echo
+    resume=
     if [ "${free:-0}" -lt $MIN_MB ]; then
-        echo "${R}Ruang kosong tidak cukup${N} (perlu minimal $((MIN_MB / 1024)) GB; disarankan 30 GB atau lebih)."
-        echo "Kecilkan dulu partisi Windows dari Windows sendiri (Senja tidak pernah mengubah ukuran NTFS):"
-        echo "  1. Di Windows buka ${B}Disk Management${N} (klik kanan Start > Disk Management)."
-        echo "  2. Klik kanan drive ${B}C:${N} > ${B}Shrink Volume${N}, isi jumlah MB yang mau diberikan ke Senja."
-        echo "  3. Biarkan ruangnya \"Unallocated\" (jangan dibuat partisi), lalu nyalakan lagi flashdisk Senja."
-        die "dibatalkan, disk tidak diubah"
+        existing=$(blkid -L SENJA_DATA 2>/dev/null)
+        if [ -n "$existing" ] && [ "$(disk_of "$existing")" = "$d" ]; then
+            echo "${Y}Ruang kosong tidak cukup${N} untuk partisi baru, tetapi ada SENJA_DATA lama di $existing pada disk ini."
+            ask "Pakai partisi SENJA_DATA yang ada itu (isinya akan diformat ulang)? [y/N]"
+            case "$REPLY" in y|Y|ya|Ya) dp=$existing; resume=1 ;; esac
+        fi
+        if [ -z "$resume" ]; then
+            echo "${R}Ruang kosong tidak cukup${N} (perlu minimal $((MIN_MB / 1024)) GB; disarankan 30 GB atau lebih)."
+            echo "Kecilkan dulu partisi Windows dari Windows sendiri (Senja tidak pernah mengubah ukuran NTFS):"
+            echo "  1. Di Windows buka ${B}Disk Management${N} (klik kanan Start > Disk Management)."
+            echo "  2. Klik kanan drive ${B}C:${N} > ${B}Shrink Volume${N}, isi jumlah MB yang mau diberikan ke Senja."
+            echo "  3. Biarkan ruangnya \"Unallocated\" (jangan dibuat partisi), lalu nyalakan lagi flashdisk Senja."
+            die "dibatalkan, disk tidak diubah"
+        fi
     fi
     bl=$(bitlocker_parts "$d")
     if [ -n "$bl" ]; then
@@ -262,7 +298,11 @@ install_beside() {
     umount $W/esp
 
     echo "Akan dilakukan:"
-    echo "  - partisi baru SENJA_DATA ext4 $(awk -v m="$free" 'BEGIN { printf "%.1f GB", m / 1024 }') di ruang kosong"
+    if [ -n "$resume" ]; then
+        echo "  - memakai partisi SENJA_DATA yang sudah ada: $dp (diformat ulang)"
+    else
+        echo "  - partisi baru SENJA_DATA ext4 $(awk -v m="$free" 'BEGIN { printf "%.1f GB", m / 1024 }') di ruang kosong"
+    fi
     echo "  - kernel Senja ($(( $(wc -c < "$K") / 1048576 )) MB) disalin ke $esp sebagai \\EFI\\senja\\senja.efi"
     echo "  - entri \"Senja Linux\" di menu boot UEFI"
     echo "  Partisi Windows dan Windows Boot Manager ${B}tidak diubah${N}."
@@ -279,30 +319,38 @@ install_beside() {
     ask "Ketik ${B}pasang${N} untuk melanjutkan, atau Enter untuk batal:"
     [ "$REPLY" = pasang ] || die "dibatalkan, disk tidak diubah"
 
-    # cadangan tabel partisi (34 sektor awal + 33 sektor akhir) sebelum diubah
-    sz=$(cat /sys/block/$d/size)
-    dd if="/dev/$d" of=$W/gpt-head.bin bs=512 count=34 2>/dev/null &&
-        dd if="/dev/$d" of=$W/gpt-tail.bin bs=512 skip=$((sz - 33)) count=33 2>/dev/null ||
-        die "gagal membaca tabel partisi"
-    msg "menambah partisi SENJA_DATA"
-    out=$(senja-mkgpt --add "/dev/$d" $MIN_MB) || die "gagal menambah partisi"
-    pn=$(echo "$out" | sed -n 's/^PART=\([0-9]*\).*/\1/p')
-    dp=$(partdev "$d" "$pn")
-    wait_dev "$dp" || die "partisi baru $dp belum terlihat; mulai ulang PC lalu jalankan senja-install lagi"
+    if [ -z "$resume" ]; then
+        # cadangan tabel partisi (34 sektor awal + 33 sektor akhir) sebelum diubah
+        sz=$(cat /sys/block/$d/size)
+        lbs=$(lbs_of $d)
+        dd if="/dev/$d" of=$W/gpt-head.bin bs=$lbs count=34 2>/dev/null &&
+            dd if="/dev/$d" of=$W/gpt-tail.bin bs=$lbs skip=$(( sz * 512 / lbs - 33 )) count=33 2>/dev/null ||
+            die "gagal membaca tabel partisi"
+        msg "menambah partisi SENJA_DATA"
+        out=$(senja-mkgpt --add "/dev/$d" $MIN_MB) || die "gagal menambah partisi"
+        pn=$(echo "$out" | sed -n 's/^PART=\([0-9]*\).*/\1/p')
+        dp=$(partdev "$d" "$pn")
+        wait_dev "$dp" || die "partisi baru $dp belum terlihat; mulai ulang PC lalu jalankan senja-install lagi"
+    fi
     msg "memformat $dp (ext4, SENJA_DATA)"
     mke2fs -q -F -t ext4 -L SENJA_DATA -m 1 "$dp" || die "gagal memformat $dp"
     mkdir -p $W/data
     mount "$dp" $W/data || die "gagal memasang $dp"
     mkdir -p $W/data/system/base
-    cp $W/gpt-head.bin $W/gpt-tail.bin $W/data/system/base/ 2>/dev/null
+    [ -n "$resume" ] || cp $W/gpt-head.bin $W/gpt-tail.bin $W/data/system/base/ 2>/dev/null
     if [ -n "$COPY" ]; then
         msg "menyalin isi SENJA_DATA (bisa beberapa menit)"
-        (cd /mnt/data && tar -cf - --exclude=./lost+found --exclude=./system/base .) | (cd $W/data && tar -xpf -) ||
+        copy_data /mnt/data $W/data --exclude=./lost+found --exclude=./system/base ||
             die "gagal menyalin isi SENJA_DATA"
     fi
     if [ -n "$DRV" ]; then
         msg "menyalin paket driver"
         cp "$DRV" $W/data/system/base/drivers.sqfs.new && mv $W/data/system/base/drivers.sqfs.new $W/data/system/base/drivers.sqfs ||
+            die "gagal menyalin paket driver"
+    elif [ -f /mnt/data/system/base/drivers.sqfs ]; then
+        msg "mempertahankan paket driver dari SENJA_DATA lama"
+        cp /mnt/data/system/base/drivers.sqfs $W/data/system/base/drivers.sqfs.new &&
+            mv $W/data/system/base/drivers.sqfs.new $W/data/system/base/drivers.sqfs ||
             die "gagal menyalin paket driver"
     fi
     copy_bundle $W/data || die "gagal menyalin paket bawaan"
@@ -314,6 +362,9 @@ install_beside() {
         { rm -f $W/esp/EFI/senja/senja.efi.new; die "gagal menyalin kernel ke partisi UEFI"; }
     cp /etc/os-release $W/esp/EFI/senja/os-release
     printf 'Senja Linux - terpasang %s di samping Windows; data di %s\r\n' "$(date '+%F %T')" "$dp" > $W/esp/EFI/senja/INSTALL.txt
+    # cadangan tabel partisi (bila dibuat) disimpan di SENJA_DATA dan tidak dipakai otomatis
+    [ -f "$W/data/system/base/gpt-head.bin" ] &&
+        printf 'Cadangan tabel partisi: %s/system/base/gpt-head.bin (sektor awal) dan gpt-tail.bin (sektor akhir).\r\n' "$dp" >> $W/esp/EFI/senja/INSTALL.txt
     sync
     cleanup
     BOOT_OK=
@@ -334,6 +385,34 @@ install_beside() {
     echo "  - Dari Senja ke Windows: menu Senja > ${B}Mulai Ulang ke Windows${N}."
     echo "  - Secure Boot harus dimatikan di pengaturan BIOS/UEFI."
     echo "  Cadangan tabel partisi lama: SENJA_DATA/system/base/gpt-head.bin dan gpt-tail.bin."
+}
+
+# pulihkan cadangan tabel partisi GPT dari SENJA_DATA (dibuat install_beside) ke disk X
+restore_gpt() {
+    d=$1
+    [ -b "/dev/$d" ] || die "/dev/$d bukan disk"
+    busy "$d" && die "/dev/$d sedang dipakai (terpasang/di-mount). Lepas dulu, lalu coba lagi."
+    gpt_head=/mnt/data/system/base/gpt-head.bin
+    gpt_tail=/mnt/data/system/base/gpt-tail.bin
+    [ -f "$gpt_head" ] && [ -f "$gpt_tail" ] ||
+        die "cadangan tabel partisi tidak ada ($gpt_head dan $gpt_tail)"
+    echo
+    echo "${R}${B}TABEL PARTISI /dev/$d AKAN DITIMPA${N} dari cadangan GPT di SENJA_DATA:"
+    echo "    $gpt_head"
+    echo "    $gpt_tail"
+    echo "    Isi partisi tidak ditulis, tetapi tabel partisi disk ini diganti persis seperti semula."
+    ask "Ketik nama disk (${B}$d${N}) untuk memulihkan tabel partisi, atau Enter untuk batal:"
+    [ "$REPLY" = "$d" ] || die "dibatalkan, disk tidak diubah"
+    sz=$(cat /sys/block/$d/size)
+    lbs=$(lbs_of $d)
+    [ "$(stat -c %s "$gpt_head" 2>/dev/null)" = $((34 * lbs)) ] ||
+        die "ukuran cadangan awal tabel partisi tidak cocok untuk /dev/$d (perlu $((34 * lbs)) byte)"
+    [ "$(stat -c %s "$gpt_tail" 2>/dev/null)" = $((33 * lbs)) ] ||
+        die "ukuran cadangan akhir tabel partisi tidak cocok untuk /dev/$d (perlu $((33 * lbs)) byte)"
+    dd if="$gpt_head" of="/dev/$d" bs=$lbs count=34 || die "gagal menulis awal tabel partisi ke /dev/$d"
+    dd if="$gpt_tail" of="/dev/$d" bs=$lbs seek=$(( sz * 512 / lbs - 33 )) count=33 || die "gagal menulis akhir tabel partisi ke /dev/$d"
+    sync
+    echo "${G}${B}Tabel partisi /dev/$d pulih.${N} Mulai ulang PC untuk memakainya."
 }
 
 # ISO edisi dev: paket bawaan media disalin ke SENJA_DATA baru sebagai paket spk terpasang
@@ -363,7 +442,7 @@ ask_vscodium() {
     case "$REPLY" in y|Y|ya|Ya) VSC=1 ;; esac
 }
 write_firstboot() { # write_firstboot DIR_SENJA_DATA
-    [ -n "$VSC" ] || return 0
+    [ -n "$VSC" ] || { rm -f "$1/system/firstboot"; return 0; }
     mkdir -p "$1/system"
     cat > "$1/system/firstboot" <<'FB'
 #!/bin/sh
@@ -387,11 +466,12 @@ FB
 
 main() {
     [ "$(id -u)" = 0 ] || die "perlu root"
-    for t in senja-mkgpt mkfs.vfat mke2fs blkid; do command -v $t >/dev/null || die "alat $t tidak ada"; done
+    for t in senja-mkgpt mkfs.vfat mke2fs blkid mount umount tar cp mv sync findfs; do command -v $t >/dev/null || die "alat $t tidak ada"; done
     case "${1:-}" in
         --list|-l) list; return ;;
         --beside) [ -n "${2:-}" ] || die "pakai: senja-install --beside /dev/X"; install_beside "${2#/dev/}"; return ;;
-        -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; return ;;
+        --restore) [ -n "${2:-}" ] || die "pakai: senja-install --restore /dev/X"; restore_gpt "${2#/dev/}"; return ;;
+        -h|--help|help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; return ;;
         /dev/*|[a-z]*) install_to "${1#/dev/}"; return ;;
     esac
     echo "${B}Pasang Senja ke disk${N}: PC menyala langsung dari disk, tanpa flashdisk."

@@ -96,16 +96,16 @@ bars() { # dBm -> batang sinyal
 cmd_scan() {
     start
     echo "${D}memindai...${N}"
-    scan_lines > /tmp/.wifi-scan.$$
-    [ -s /tmp/.wifi-scan.$$ ] || { rm -f /tmp/.wifi-scan.$$; echo "tidak ada jaringan ditemukan"; return 1; }
+    scan_lines > /run/.wifi-scan
+    [ -s /run/.wifi-scan ] || { rm -f /run/.wifi-scan; echo "tidak ada jaringan ditemukan"; return 1; }
     cur=$(dec "$(W status 2>/dev/null | sed -n 's/^ssid=//p')")
     n=0
     while IFS='	' read -r sig sec h; do
         n=$((n + 1)); s=$(unhex "$h")
         m=; [ "$s" = "$cur" ] && [ "$(state)" = COMPLETED ] && m=" ${G}● tersambung${N}"
         printf "%3d  %b  %-32s ${D}%s${N}%b\n" $n "$(bars "$sig")" "$s" "$sec" "$m"
-    done < /tmp/.wifi-scan.$$
-    [ "$1" = keep ] || rm -f /tmp/.wifi-scan.$$
+    done < /run/.wifi-scan
+    [ "$1" = keep ] || rm -f /run/.wifi-scan
 }
 
 net_id() { # id jaringan tersimpan untuk SSID
@@ -116,7 +116,8 @@ net_id() { # id jaringan tersimpan untuk SSID
 
 ask_pass() {
     printf "%s" "$1" >&2
-    stty -echo 2>/dev/null; read -r p; stty echo 2>/dev/null; echo >&2
+    trap 'stty echo 2>/dev/null; exit 130' INT
+    stty -echo 2>/dev/null; read -r p; stty echo 2>/dev/null; trap - INT; echo >&2
     printf %s "$p"
 }
 
@@ -140,7 +141,7 @@ cmd_connect() {
     id=$(W add_network | tail -1)
     W set_network "$id" ssid "$(hex "$ssid")" >/dev/null
     [ -n "$hidden" ] && W set_network "$id" scan_ssid 1 >/dev/null
-    q() { printf '"%s"' "$1"; }
+    q() { v=$(printf %s "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'); printf '"%s"' "$v"; }
     case "$sec" in
         WPA2)       W set_network "$id" key_mgmt WPA-PSK >/dev/null
                     W set_network "$id" psk "$(q "$pass")" >/dev/null ;;
@@ -240,16 +241,16 @@ cmd_menu() {
             h|H) printf "Nama jaringan (SSID): "; read -r s; [ -n "$s" ] && cmd_connect "$s" ;;
             l|L) printf "Nama jaringan yang dilupakan: "; read -r s; [ -n "$s" ] && cmd_forget "$s" ;;
             *[!0-9]*) echo "pilihan tidak dikenal" ;;
-            *) line=$(sed -n "${c}p" /tmp/.wifi-scan.* 2>/dev/null | head -1)
+            *) line=$(sed -n "${c}p" /run/.wifi-scan 2>/dev/null | head -1)
                if [ -n "$line" ]; then cmd_connect "$(unhex "$(printf %s "$line" | cut -f3)")"
                else echo "nomor tidak ada"; fi ;;
         esac
     )
-    rm -f /tmp/.wifi-scan.*
+    rm -f /run/.wifi-scan
     printf "\nTekan Enter untuk menutup"; read -r _
 }
 
-[ "$(id -u)" = 0 ] || [ "${1:-}" = "" ] || die "perlu root"
+[ "$(id -u)" = 0 ] || [ "${1:-}" = "" ] || [ "${1:-}" = list ] || [ "${1:-}" = ls ] || die "perlu root"
 case "${1:-}" in
     "")              cmd_status ;;
     menu)            cmd_menu ;;

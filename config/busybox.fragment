@@ -35,3 +35,9 @@ CONFIG_DEFAULT_DEPMOD_FILE="modules.dep"
 # Sertifikat tidak diverifikasi di sini; spk memeriksa tanda tangan ed25519 + SHA-256.
 CONFIG_FEATURE_WGET_HTTPS=y
 # CONFIG_FEATURE_WGET_OPENSSL is not set
+# applet yang dipakai rootfs (mountpoint di rcS/spk, flock di spk/senja-update):
+# cegah drift defconfig membuangnya diam-diam
+CONFIG_MOUNTPOINT=y
+CONFIG_FLOCK=y
+# senja-foreign import .deb butuh `ar` (defconfig mematikannya)
+CONFIG_AR=y

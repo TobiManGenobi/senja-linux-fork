@@ -24,9 +24,16 @@ B=$(printf '\033[1m'); G=$(printf '\033[32m'); Y=$(printf '\033[33m'); R=$(print
 die()  { echo "${R}senja-update:${N} $*" >&2; exit 1; }
 msg()  { echo "${B}::${N} $*"; }
 log()  { echo "$(date '+%F %T') $*" >> $SYS/log 2>/dev/null; echo "$*" >> /run/senja-update.log; }
+put() { printf '%s\n' "$2" > "$1.new" && mv "$1.new" "$1"; }
+lock_update() { exec 9>/run/senja-update.lock; flock -n 9 || die "pembaruan lain sedang berjalan"; }
 # unduh URL BERKAS (TLS tidak diperiksa wget BusyBox: keamanan dari tanda tangan + SHA-256)
 dl() {
-    local e; e=$(wget -q -O "$2" "$1" 2>&1); local rc=$?
+    local max=${3:-} e rc
+    if [ -n "$max" ]; then
+        e=$( ( ulimit -f $(( (max + 511) / 512 )); wget -q -O "$2" "$1" ) 2>&1); rc=$?
+    else
+        e=$(wget -q -O "$2" "$1" 2>&1); rc=$?
+    fi
     [ $rc = 0 ] || echo "$e" | grep -v 'certificate validation' >&2
     return $rc
 }
@@ -40,25 +47,28 @@ need_data() {
   atau ganti berkas ISO di folder Senja portable."
 }
 
-# manifest bertanda tangan -> $T/manifest; mengisi NEWVER NEWBUILD
+# manifest bertanda tangan -> $T/manifest; mengisi NEWVER NEWBUILD NEWEPOCH
 fetch_manifest() {
     T=$(mktemp -d /tmp/senja-update.XXXXXX)
     trap 'rm -rf "$T"' EXIT
-    dl "$URL/manifest" "$T/manifest" && dl "$URL/manifest.sig" "$T/manifest.sig" ||
+    dl "$URL/manifest" "$T/manifest" 1048576 && dl "$URL/manifest.sig" "$T/manifest.sig" 65536 ||
         die "gagal mengunduh info versi dari $URL (cek koneksi internet)"
     spk-verify "$PUBKEY" "$T/manifest" "$T/manifest.sig" >/dev/null 2>&1 ||
         die "tanda tangan info versi tidak valid - dibatalkan"
     NEWVER=$(awk '$1 == "version" {print $2}' "$T/manifest")
     NEWBUILD=$(awk '$1 == "build" {print $2}' "$T/manifest")
     case "$NEWBUILD" in ''|*[!0-9]*) die "info versi rusak" ;; esac
+    NEWEPOCH=$(awk '$1 == "epoch" {print $2}' "$T/manifest")
+    case "$NEWEPOCH" in ''|*[!0-9]*) die "manifest tanpa epoch" ;; esac
 }
 
 # berkas KIND dari manifest -> TUJUAN, diperiksa ukuran + SHA-256
 get_file() {
     set -- $(awk -v k="$1" '$1 == k {print $2, $3, $4}' "$T/manifest") "$2"
     [ $# = 4 ] || die "info versi tidak memuat $1"
+    case "$2" in ''|*[!0-9]*) die "ukuran $1 di info versi tidak valid" ;; esac
     msg "mengunduh $1 ($(( $2 / 1048576 )) MB)"
-    dl "$URL/$1" "$4.part" || die "gagal mengunduh $1"
+    dl "$URL/$1" "$4.part" $(( $2 + 1048576 )) || die "gagal mengunduh $1"
     [ "$(wc -c < "$4.part")" = "$2" ] && echo "$3  $4.part" | sha256sum -c -s ||
         { rm -f "$4.part"; die "$1 rusak (checksum tidak cocok) - dibatalkan"; }
     mv "$4.part" "$4"
@@ -76,10 +86,16 @@ cmd_check() {
 cmd_install() {
     [ "$(id -u)" = 0 ] || die "perlu root"
     need_data
+    lock_update
     fetch_manifest
+    if [ -f $SYS/epoch ]; then
+        oldepoch=$(cat $SYS/epoch 2>/dev/null)
+        case "$oldepoch" in ''|*[!0-9]*) ;;
+        *) [ "$NEWEPOCH" -lt "$oldepoch" ] && die "versi pembaruan lebih lama" ;; esac
+    fi
     if [ "$NEWBUILD" -le "$RUN" ]; then echo "${G}Sudah versi terbaru${N} (Senja $VERSION_ID, build $RUN)."; return 0; fi
     if [ "$NEWBUILD" = "$(staged)" ] && [ -f $SYS/$NEWBUILD/vmlinuz ]; then
-        rm -f $SYS/failed; echo 0 > $SYS/tries
+        rm -f $SYS/failed; put $SYS/tries 0; put $SYS/epoch "$NEWEPOCH"
         echo "${Y}Versi build $NEWBUILD sudah siap. Mulai ulang Senja untuk memakainya.${N}"; return 0
     fi
     msg "versi baru: Senja $NEWVER, build $NEWBUILD (berjalan: build $RUN)"
@@ -105,14 +121,17 @@ cmd_install() {
     get_file kernel "$D/vmlinuz"
     [ -n "${getdrv:-}" ] && get_file drivers "$D/drivers.sqfs"
     cp "$T/manifest" "$D/manifest"
+    mountpoint -q /mnt/data || die "SENJA_DATA terlepas saat mengunduh; pembaruan dibatalkan"
     rm -rf "$SYS/$NEWBUILD"; mv "$D" "$SYS/$NEWBUILD"
     # yang sebelumnya disiapkan (atau sistem yang sedang berjalan) menjadi cadangan
     old=$(staged)
     if [ -n "$(cmdline_sys)" ]; then prev=$(cmdline_sys); else prev=base; fi
-    [ -n "$old" ] && [ "$old" != "$prev" ] && [ ! -f $SYS/failed ] && [ -f "$SYS/$old/vmlinuz" ] && prev=$old
-    echo "$prev" > $SYS/previous
-    echo "$NEWBUILD" > $SYS/current
-    echo 0 > $SYS/tries
+    [ -n "$old" ] && [ "$old" != "$prev" ] && [ "$old" != "$NEWBUILD" ] &&
+        [ "$old" != "$(cat $SYS/failed 2>/dev/null)" ] && [ -f "$SYS/$old/vmlinuz" ] && prev=$old
+    put $SYS/previous "$prev"
+    put $SYS/current "$NEWBUILD"
+    put $SYS/tries 0
+    put $SYS/epoch "$NEWEPOCH"
     rm -f $SYS/failed
     # bersihkan versi lama selain yang aktif + cadangan
     for d in $SYS/[0-9]*; do
@@ -141,14 +160,15 @@ cmd_status() {
 cmd_rollback() {
     [ "$(id -u)" = 0 ] || die "perlu root"
     need_data
+    lock_update
     c=$(staged)
     p=$(cat $SYS/previous 2>/dev/null)
     [ -n "$p" ] || p=base
     [ "$p" = base ] || [ -f "$SYS/$p/vmlinuz" ] || p=base
     [ -n "$c" ] && [ "$c" != base ] || [ "$p" != base ] || die "tidak ada versi lain untuk dipilih (sudah memakai sistem bawaan)"
-    echo "$p" > $SYS/current
-    echo "$c" > $SYS/previous
-    echo 0 > $SYS/tries
+    put $SYS/current "$p"
+    put $SYS/previous "$c"
+    put $SYS/tries 0
     rm -f $SYS/failed
     sync
     log "rollback: $(pretty "$c") -> $(pretty "$p")"
@@ -159,6 +179,7 @@ cmd_rollback() {
 # boot: sistem bawaan baru saja memasang SENJA_DATA. Bila ada versi lebih baru
 # yang disiapkan, pindah ke sana (tidak kembali bila berhasil).
 cmd_boot() {
+    lock_update
     [ -n "$(cmdline_sys)" ] && return 0                   # sudah berjalan dari pembaruan
     c=$(staged)
     case "$c" in ''|base|*[!0-9]*) return 0 ;; esac
@@ -166,16 +187,19 @@ cmd_boot() {
     [ -f "$SYS/$c/vmlinuz" ] || { log "build $c: vmlinuz hilang"; return 0; }
     t=$(cat $SYS/tries 2>/dev/null); t=${t:-0}
     if [ "$t" -ge $MAXTRY ]; then
-        [ "$(cat $SYS/failed 2>/dev/null)" = "$c" ] || { echo "$c" > $SYS/failed; log "build $c gagal menyala $t kali: memakai sistem bawaan"; }
+        [ "$(cat $SYS/failed 2>/dev/null)" = "$c" ] || { put $SYS/failed "$c"; log "build $c gagal menyala $t kali: memakai sistem bawaan"; }
         return 0
     fi
-    echo $((t + 1)) > $SYS/tries
+    if ! put $SYS/tries $((t + 1)); then
+        log "gagal menulis tries; tidak kexec"
+        return 0
+    fi
     # baris perintah dari bootloader saja: bagian bawaan kernel ditambahkan kernel baru sendiri
     args=$(tr -s ' \n' '  ' < /proc/cmdline)
     builtin=$(cat /etc/senja/kernel-cmdline 2>/dev/null)
     [ -n "$builtin" ] && args=${args#"$builtin"}
     args=$(echo "$args" | sed 's/BOOT_IMAGE=[^ ]*//; s/senja\.sys=[^ ]*//; s/panic=[^ ]*//')
-    args=$(echo $args senja.sys=$c panic=10)
+    args="$args senja.sys=$c panic=10"
     log "boot: pindah ke build $c (percobaan $((t + 1)))"
     sync
     if senja-kexec -l "$SYS/$c/vmlinuz" "$args" 2>> /run/senja-update.log; then
@@ -184,15 +208,15 @@ cmd_boot() {
         mount -o remount,rw /mnt/data 2>/dev/null
     fi
     log "boot: kexec gagal, memakai sistem bawaan"
-    echo $t > $SYS/tries 2>/dev/null
     return 0
 }
 
 # ok: boot selesai. Versi yang berjalan dari pembaruan terbukti menyala.
 cmd_ok() {
+    lock_update
     s=$(cmdline_sys)
     [ -n "$s" ] && [ "$s" = "$(staged)" ] || return 0
-    [ "$(cat $SYS/tries 2>/dev/null)" = 0 ] || { echo 0 > $SYS/tries; log "build $s menyala dengan baik"; }
+    [ "$(cat $SYS/tries 2>/dev/null)" = 0 ] || { put $SYS/tries 0; log "build $s menyala dengan baik"; }
     rm -f $SYS/failed
 }
 

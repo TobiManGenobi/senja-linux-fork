@@ -34,7 +34,7 @@ mdev -s 2>/dev/null
 # framebuffer firmware.
 mkdir -p /mnt/media /mnt/drivers
 find_media() {
-    for d in /dev/sr[0-9] /dev/sd[a-z] /dev/vd[a-z] /dev/nvme[0-9]n[0-9] /dev/mmcblk[0-9]; do
+    for d in /dev/sr[0-9] /dev/sd[a-z]*[0-9]* /dev/vd[a-z]*[0-9]* /dev/nvme[0-9]*n[0-9]* /dev/mmcblk[0-9]*p[0-9]*; do
         [ -b "$d" ] || continue
         mount -t iso9660 -o ro "$d" /mnt/media 2>/dev/null || continue
         [ -f /mnt/media/boot/vmlinuz ] && { media=$d; return 0; }
@@ -64,19 +64,42 @@ disk_of() {
 
 # penyimpanan persisten: partisi berlabel SENJA_DATA dipasang sebagai /root
 mount_data() {
-    mountpoint -q /mnt/data && return 0
+    if mountpoint -q /mnt/data; then
+        # remount rw pernah gagal (mis. senja-update kexec): pulihkan, jangan menyerah read-only
+        [ ! -w /mnt/data ] && mount -o remount,rw /mnt/data 2>/dev/null
+        return 0
+    fi
     # lebih dari satu SENJA_DATA (mis. disk terpasang + flashdisk lama): pilih yang satu disk dengan sistem
-    local all p
+    local all p bootp picked bootdisk
     all=$(blkid 2>/dev/null | sed -n 's/^\([^:]*\):.*LABEL="SENJA_DATA".*/\1/p')
     data=$(echo "$all" | head -n 1)
     [ -n "$data" ] || data=$(findfs LABEL=SENJA_DATA 2>/dev/null)
     [ -n "$data" ] || return 1
     if [ -n "$media" ]; then
-        for p in $all; do [ "$(disk_of "$p")" = "$(disk_of "$media")" ] && data=$p; done
+        for p in $all; do
+            [ "$(disk_of "$p")" = "$(disk_of "$media")" ] && data=$p && picked=1
+        done
+    fi
+    # tanpa media: utamakan SENJA_DATA di disk yang sama dengan partisi SENJA_BOOT
+    if [ -z "$media" ] && [ -z "$picked" ]; then
+        bootp=$(findfs LABEL=SENJA_BOOT 2>/dev/null)
+        if [ -n "$bootp" ]; then
+            for p in $all; do
+                [ "$(disk_of "$p")" = "$(disk_of "$bootp")" ] && data=$p && picked=1
+            done
+        fi
+    fi
+    # beberapa kandidat tanpa preferensi yang cocok: catat pilihannya supaya bisa ditelusuri
+    if [ -z "$picked" ] && [ "$(echo "$all" | wc -l)" -gt 1 ]; then
+        bootdisk=
+        [ -n "$media" ] && bootdisk=$(disk_of "$media")
+        [ -z "$bootdisk" ] && [ -n "${bootp:-}" ] && bootdisk=$(disk_of "$bootp")
+        echo "SENJA_DATA banyak: dipilih $data (disk $(disk_of "$data")) (semua: $(echo $all)); disk boot/media: ${bootdisk:-tidak diketahui}" >> /run/senja-hw.log
+        echo 'PERINGATAN: SENJA_DATA dari disk lain dipakai' >> /run/senja-hw.log
     fi
     # ext2/3/4: periksa dulu (cepat bila bersih; memperbaiki sisa mati listrik)
     case "$(blkid "$data" 2>/dev/null)" in
-        *TYPE=\"ext*) command -v e2fsck >/dev/null && { e2fsck -p "$data" > /run/senja-fsck.log 2>&1
+        *TYPE=\"ext*) command -v e2fsck >/dev/null && { timeout 300 e2fsck -p "$data" > /run/senja-fsck.log 2>&1
             [ $? -ge 4 ] && echo "SENJA_DATA $data: e2fsck menemukan kesalahan (lihat /run/senja-fsck.log)" >> /run/senja-hw.log; } ;;
     esac
     mkdir -p /mnt/data
@@ -120,7 +143,7 @@ fi
         [ -e /dev/fb0 ] && /usr/bin/sde --splash 35 2>/dev/null
         for dev in /sys/bus/pci/devices/* /sys/bus/usb/devices/*; do
             [ -f "$dev/modalias" ] && [ ! -e "$dev/driver" ] || continue
-            /usr/bin/senja-modload "$(cat "$dev/modalias")" && [ -e "$dev/driver" ] &&
+            timeout 5 /usr/bin/senja-modload "$(cat "$dev/modalias")" && [ -e "$dev/driver" ] &&
                 echo "driver: ${dev##*/} -> $(basename "$(readlink "$dev/driver")")"
         done
     else
@@ -158,7 +181,10 @@ fi
 [ -d /mnt/drivers/modules ] && /usr/bin/senja-wifi boot >/dev/null 2>&1 &
 
 # paket spk yang sudah dipasang (tersimpan di SENJA_DATA, atau baru saja di RAM)
-[ -x /usr/bin/spk ] && /usr/bin/spk boot >/dev/null 2>&1
+[ -x /usr/bin/spk ] && timeout 60 /usr/bin/spk boot >/dev/null 2>&1
+
+# AppImage asing yang pernah diimpor (senja-foreign): pasang kembali mount-nya
+timeout 20 /usr/bin/senja-foreign boot >/dev/null 2>&1 || true
 
 # zram: swap terkompresi sebesar separuh RAM (Node/Next.js butuh memori cukup besar)
 if [ -e /sys/block/zram0/disksize ]; then

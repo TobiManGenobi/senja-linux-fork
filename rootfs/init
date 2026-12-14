@@ -10,14 +10,17 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc
 if [ -d /newroot ] || mkdir /newroot; then
     if mount -t tmpfs -o mode=755,size=80% root /newroot; then
+        ok=1
         for d in /*; do
             case "$d" in /newroot|/proc|/sys|/dev) continue ;; esac
-            cp -a "$d" /newroot/
+            cp -a "$d" /newroot/ || { ok=; break; }
         done
-        mkdir -p /newroot/proc /newroot/sys /newroot/dev
-        cp -a /dev/console /dev/null /dev/tty0 /newroot/dev/ 2>/dev/null
-        umount /proc
-        exec switch_root /newroot /sbin/init
+        if [ -n "$ok" ]; then
+            mkdir -p /newroot/proc /newroot/sys /newroot/dev
+            cp -a /dev/console /dev/null /dev/tty0 /newroot/dev/ 2>/dev/null
+            umount /proc
+            exec switch_root /newroot /sbin/init
+        fi
     fi
 fi
 # gagal: tetap jalan dari initramfs (Flatpak tidak akan bisa membuat sandbox)

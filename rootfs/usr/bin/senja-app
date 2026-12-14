@@ -14,6 +14,10 @@ command -v flatpak >/dev/null || { echo "senja-app: Flatpak belum terpasang (spk
 [ -n "$1" ] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 R=/run/user/$uid
+# $R milik user senja: symlink/berkas biasa di sana tidak boleh diikuti chown
+if [ -L "$R" ] || { [ -e "$R" ] && [ ! -d "$R" ]; }; then
+    echo "senja-app: $R bukan direktori biasa" >&2; exit 1
+fi
 mkdir -p $R && chown $U:$U $R && chmod 700 $R
 [ -S $R/wayland-0 ] || { echo "senja-app: sde belum menyediakan socket Wayland di $R" >&2; exit 1; }
 export HOME=/home/$U USER=$U LOGNAME=$U SHELL=/bin/sh XDG_RUNTIME_DIR=$R WAYLAND_DISPLAY=wayland-0
@@ -38,6 +42,9 @@ if ! [ -S $R/bus ] || ! pgrep -u $uid -x dbus-daemon >/dev/null; then
     i=0; while [ ! -S $R/bus ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done
 fi
 
-log=$R/senja-app.log
-echo "== $(date '+%F %T') $* ${NOX:-}" >> $log; chown $U:$U $log
+# log milik root di /run: jangan tulis/chown di dalam $R milik user senja
+log=/run/senja-app.log
+[ -L "$log" ] && rm -f "$log"
+[ -e "$log" ] || (umask 077; : >> "$log")
+echo "== $(date '+%F %T') $* ${NOX:-}" >> $log
 exec setuidgid $U flatpak run "$@" >> $log 2>&1

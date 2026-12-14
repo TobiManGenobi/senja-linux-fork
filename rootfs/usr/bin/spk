@@ -34,9 +34,26 @@ warn() { echo "${Y}spk:${N} $*" >&2; }
 # unduh URL BERKAS. Sertifikat TLS tidak diverifikasi wget BusyBox; keamanan
 # datang dari tanda tangan ed25519 INDEX + SHA-256 setiap paket.
 dl() {
-    local e; e=$(wget -q -O "$2" "$1" 2>&1); local rc=$?
+    local max=${3:-} e rc
+    if [ -n "$max" ]; then
+        e=$( ( ulimit -f $(( (max + 511) / 512 )); wget -q -O "$2" "$1" ) 2>&1); rc=$?
+    else
+        e=$(wget -q -O "$2" "$1" 2>&1); rc=$?
+    fi
     [ $rc = 0 ] || echo "$e" | grep -v 'certificate validation' >&2
     return $rc
+}
+
+TAB=$(printf '\t')
+# nama paket dipakai sebagai komponen path ($DB/NAMA, $MNT/NAMA): tolak
+# yang kosong, berawalan titik, mengandung '/'/spasi/tab atau karakter liar
+valid_name() {
+    case "$1" in ''|.*|*/*|*" "*|*"$TAB"*) return 1 ;; esac
+    case "$1" in *[!-A-Za-z0-9._+]*) return 1 ;; esac
+}
+# berkas paket hanya nama dasar: tanpa '/' dan bukan '.'/'..' sebagai komponen
+valid_file() {
+    case "$1" in ''|.|..|*/*) return 1 ;; esac
 }
 
 need_root() { [ "$(id -u)" = 0 ] || die "perlu root"; }
@@ -74,10 +91,21 @@ cmd_update() {
     mkdir -p "$STORE"
     msg "mengambil daftar paket dari $REPO"
     rm -f "$INDEX.new" "$INDEX.sig.new"
-    dl "$REPO/INDEX" "$INDEX.new" && dl "$REPO/INDEX.sig" "$INDEX.sig.new" ||
+    dl "$REPO/INDEX" "$INDEX.new" 33554432 && dl "$REPO/INDEX.sig" "$INDEX.sig.new" 65536 ||
         { rm -f "$INDEX.new" "$INDEX.sig.new"; die "gagal mengunduh (cek koneksi internet)"; }
     spk-verify "$PUBKEY" "$INDEX.new" "$INDEX.sig.new" ||
         { rm -f "$INDEX.new" "$INDEX.sig.new"; die "tanda tangan INDEX tidak valid - dibatalkan"; }
+    # epoch anti-replay: INDEX bertanda tangan lama tidak boleh menang
+    epoch=$(sed -n 's/^E:\([0-9][0-9]*\).*/\1/p' "$INDEX.new" | head -n 1)
+    [ -n "$epoch" ] || { rm -f "$INDEX.new" "$INDEX.sig.new"; die "INDEX tanpa epoch"; }
+    if [ -f "$STORE/epoch" ]; then
+        oldepoch=$(cat "$STORE/epoch" 2>/dev/null)
+        case "$oldepoch" in ''|*[!0-9]*) ;;
+        *) [ "$epoch" -lt "$oldepoch" ] &&
+            { rm -f "$INDEX.new" "$INDEX.sig.new"; die "INDEX lebih lama dari tersimpan"; } ;; esac
+    fi
+    printf '%s\n' "$epoch" > "$STORE/epoch.new" && mv "$STORE/epoch.new" "$STORE/epoch" ||
+        { rm -f "$INDEX.new" "$INDEX.sig.new" "$STORE/epoch.new"; die "gagal menyimpan epoch INDEX"; }
     mv "$INDEX.new" "$INDEX"; mv "$INDEX.sig.new" "$INDEX.sig"
     echo "   $(grep -c '^P:' "$INDEX") paket tersedia (tanda tangan valid)"
 }
@@ -94,12 +122,14 @@ inst_ver()  { sed -n 's/^version=//p' "$DB/$1/info" "$BDB/$1/info" 2>/dev/null |
 
 cmd_search() {
     ensure_index
-    awk -v q="$1" -v db="$DB" -v g="$G" -v d="$D" -v n="$N" -v b="$B" '
+    inst=$(ls "$DB" 2>/dev/null | tr '\n' ',')
+    awk -v q="$1" -v inst="$inst" -v g="$G" -v d="$D" -v n="$N" -v b="$B" '
+        BEGIN { m = split(inst, a, ","); for (i = 1; i <= m; i++) if (a[i] != "") seen[a[i]] = 1 }
         /^P:/ { p = substr($0, 3) } /^V:/ { v = substr($0, 3) } /^T:/ { t = substr($0, 3) }
         /^I:/ { s = substr($0, 3) }
         /^$/ && p != "" {
             if (q == "" || index(tolower(p " " t), tolower(q))) {
-                mark = (system("test -f " db "/" p "/info") == 0) ? g " [terpasang]" n : ""
+                mark = (p in seen) ? g " [terpasang]" n : ""
                 printf "%s%-16s%s %s%-14s%s %s%s\n", b, p, n, d, v, n, t, mark
             }
             p = ""
@@ -158,7 +188,7 @@ link_dir() {
         if [ -L "$t" ]; then
             cur=$(readlink "$t")
             case "$cur" in
-            "$MNT/$p/"*) continue ;;                      # sudah milik paket ini
+            "$MNT/$p/"*) echo "$t" >> "$DB/$p/links"; continue ;; # sudah milik paket ini
             "$MNT/"*)
                 # direktori milik paket lain yang "dilipat" jadi satu symlink: buka
                 if [ -d "$src/$e" ] && [ ! -L "$src/$e" ] && [ -d "$t" ]; then
@@ -206,9 +236,21 @@ unlink_pkg() {
 
 # activate NAMA: mount + link (dipakai saat install dan saat boot)
 activate() {
-    local p=$1 f
-    f=$PKGS/$(sed -n 's/^file=//p' "$DB/$p/info")
+    local p=$1 f h
+    valid_name "$p" || { warn "nama paket tidak valid: $p"; return 1; }
+    f=$(sed -n 's/^file=//p' "$DB/$p/info")
+    valid_file "$f" || { warn "berkas paket $p tidak valid: $f"; return 1; }
+    f=$PKGS/$f
     [ -f "$f" ] || { warn "berkas paket hilang: $f"; return 1; }
+    # paket dari STORE yang ada di INDEX diperiksa ulang SHA-256-nya
+    # sebelum mount (boot bundle dari media ISO tidak lewat pemeriksaan ini:
+    # medianya sumber sistem yang menyala). Gagal = return 1, jangan die:
+    # jalur boot harus tetap bisa memasang paket lain
+    if [ "$PKGS" != "$BUNDLE" ] && in_index "$p"; then
+        h=$(idx "$p" H)
+        [ "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)" = "$h" ] ||
+            { warn "checksum $p tidak cocok dengan INDEX - tidak dipasang"; return 1; }
+    fi
     mkdir -p "$MNT/$p"
     mountpoint -q "$MNT/$p" || mount -t squashfs -o ro,loop "$f" "$MNT/$p" || { warn "gagal mount $p"; return 1; }
     rm -f "$DB/$p/links" "$DB/$p/dirs" "$DB/$p/conflicts"
@@ -230,6 +272,7 @@ deactivate() {
 ORDER=
 resolve() { # urutan pasang: dependensi dulu
     local p=$1 d
+    valid_name "$p" || die "nama paket tidak valid: $p"
     case " $ORDER " in *" $p "*) return ;; esac
     case " $VISIT " in *" $p "*) return ;; esac
     VISIT="$VISIT $p"
@@ -239,13 +282,19 @@ resolve() { # urutan pasang: dependensi dulu
 }
 
 fetch_pkg() { # fetch_pkg NAMA -> unduh & periksa, cetak path
-    local p=$1 f h sz
+    local p=$1 f h sz max
+    valid_name "$p" || die "nama paket tidak valid: $p"
     f=$(idx "$p" F); h=$(idx "$p" H); sz=$(idx "$p" S)
+    valid_file "$f" || die "berkas paket $p tidak valid: $f"
+    case "$sz" in ''|*[!0-9]*) max=536870912 ;; *) max=$((sz + 1048576)) ;; esac
     mkdir -p "$PKGS"
     if [ -f "$PKGS/$f" ] && [ "$(sha256sum "$PKGS/$f" | cut -d' ' -f1)" = "$h" ]; then return 0; fi
     echo "   ${D}unduh $f ($(human "$sz"))${N}" >&2
     rm -f "$PKGS/$f.part"
-    dl "$REPO/$f" "$PKGS/$f.part" || { rm -f "$PKGS/$f.part"; die "gagal mengunduh $f"; }
+    dl "$REPO/$f" "$PKGS/$f.part" "$max" || { rm -f "$PKGS/$f.part"; die "gagal mengunduh $f"; }
+    case "$sz" in ''|*[!0-9]*) ;;
+    *) [ "$(wc -c < "$PKGS/$f.part")" = "$sz" ] ||
+        { rm -f "$PKGS/$f.part"; die "ukuran $f tidak cocok dengan INDEX - dibatalkan"; } ;; esac
     [ "$(sha256sum "$PKGS/$f.part" | cut -d' ' -f1)" = "$h" ] ||
         { rm -f "$PKGS/$f.part"; die "checksum $f tidak cocok - dibatalkan"; }
     mv "$PKGS/$f.part" "$PKGS/$f"
@@ -253,11 +302,14 @@ fetch_pkg() { # fetch_pkg NAMA -> unduh & periksa, cetak path
 
 install_one() { # install_one NAMA  (versi dari INDEX)
     local p=$1 f
+    valid_name "$p" || die "nama paket tidak valid: $p"
     f=$(idx "$p" F)
+    valid_file "$f" || die "berkas paket $p tidak valid: $f"
     fetch_pkg "$p"
     mkdir -p "$DB/$p"
     printf 'name=%s\nversion=%s\nfile=%s\ndeps=%s\n' "$p" "$(idx "$p" V)" "$f" "$(idx "$p" D)" > "$DB/$p/info"
-    activate "$p" || { rm -rf "$DB/${p:?}"; die "gagal memasang $p"; }
+    activate "$p" || { rm -rf "$DB/${p:?}"; return 1; }
+    return 0
 }
 
 cmd_install() {
@@ -274,7 +326,8 @@ cmd_install() {
     if [ -z "$todo" ]; then echo "sudah terpasang semua"; else
         msg "akan dipasang:$todo  (unduhan $(human $sz))"
         for p in $todo; do
-            install_one "$p"
+            install_one "$p" || die "gagal memasang $p"
+            grep -qx "$p" "$STORE/order" 2>/dev/null || echo "$p" >> "$STORE/order"
             echo "   ${G}✓${N} $p $(idx "$p" V)"
         done
     fi
@@ -294,11 +347,16 @@ rdeps() { # paket terpasang yang bergantung pada $1
 
 remove_one() {
     local p=$1 f
+    valid_name "$p" || die "nama paket tidak valid: $p"
     f=$(sed -n 's/^file=//p' "$DB/$p/info")
+    valid_file "$f" || die "berkas paket $p tidak valid: $f"
     deactivate "$p"
     rm -f "$PKGS/$f"
     rm -rf "$DB/${p:?}"
     grep -vx "$p" "$STORE/world" > "$STORE/world.tmp" 2>/dev/null; mv "$STORE/world.tmp" "$STORE/world"
+    if [ -f "$STORE/order" ]; then
+        grep -vx "$p" "$STORE/order" > "$STORE/order.tmp" 2>/dev/null; mv "$STORE/order.tmp" "$STORE/order"
+    fi
 }
 
 cmd_remove() {
@@ -306,6 +364,7 @@ cmd_remove() {
     [ $# -gt 0 ] || die "pakai: spk remove NAMA..."
     local p r
     for p in "$@"; do
+        valid_name "$p" || die "nama paket tidak valid: $p"
         bundled "$p" && die "$p bawaan ISO (read-only), tidak bisa dihapus"
         installed "$p" || die "tidak terpasang: $p"
         r=$(rdeps "$p" | grep -vxF "$(printf '%s\n' "$@")" | tr '\n' ' ')
@@ -330,7 +389,7 @@ cmd_remove() {
 cmd_upgrade() {
     need_root
     cmd_update
-    local p n=0 newdeps
+    local p n=0 newdeps old oldver olddeps
     for d in "$DB"/*/info; do
         [ -f "$d" ] || continue
         p=${d%/info}; p=${p##*/}
@@ -339,16 +398,28 @@ cmd_upgrade() {
         msg "$p $(inst_ver "$p") -> $(idx "$p" V)"
         fetch_pkg "$p"
         old=$(sed -n 's/^file=//p' "$DB/$p/info")
+        oldver=$(inst_ver "$p")
+        olddeps=$(sed -n 's/^deps=//p' "$DB/$p/info")
         deactivate "$p"
-        [ "$old" = "$(idx "$p" F)" ] || rm -f "$PKGS/$old"
-        install_one "$p"
+        if ! install_one "$p"; then
+            mkdir -p "$DB/$p"
+            printf 'name=%s\nversion=%s\nfile=%s\ndeps=%s\n' "$p" "$oldver" "$old" "$olddeps" > "$DB/$p/info"
+            activate "$p"
+            die "gagal memperbarui $p; versi lama dipasang kembali"
+        fi
+        [ "$old" = "$(idx "$p" F)" ] || { valid_file "$old" && rm -f "$PKGS/$old"; }
+        grep -qx "$p" "$STORE/order" 2>/dev/null || echo "$p" >> "$STORE/order"
         n=$((n + 1))
     done
     # dependensi baru dari versi yang diperbarui
     ORDER= VISIT=
     for d in "$DB"/*/info; do p=${d%/info}; p=${p##*/}; in_index "$p" && resolve "$p"; done
     newdeps=; for p in $ORDER; do installed "$p" || newdeps="$newdeps $p"; done
-    for p in $newdeps; do install_one "$p"; echo "   ${G}✓${N} $p (dependensi baru)"; done
+    for p in $newdeps; do
+        install_one "$p" || die "gagal memasang $p"
+        grep -qx "$p" "$STORE/order" 2>/dev/null || echo "$p" >> "$STORE/order"
+        echo "   ${G}✓${N} $p (dependensi baru)"
+    done
     [ $n = 0 ] && [ -z "$newdeps" ] && echo "   semua paket sudah versi terbaru"
     return 0
 }
@@ -356,9 +427,17 @@ cmd_upgrade() {
 # dipanggil rcS: pasang kembali paket yang tersimpan
 cmd_boot() {
     QUIET=1
+    # urutan pasang deterministik dari $STORE/order; paket di luar daftar (glob) menyusul
+    if [ -f "$STORE/order" ]; then
+        while read -r p; do
+            [ -n "$p" ] && [ -f "$DB/$p/info" ] && activate "$p"
+        done < "$STORE/order"
+    fi
     for d in "$DB"/*/info; do
         [ -f "$d" ] || continue
-        p=${d%/info}; activate "${p##*/}"
+        p=${d%/info}; p=${p##*/}
+        grep -qx "$p" "$STORE/order" 2>/dev/null && continue
+        activate "$p"
     done
     boot_bundle
     return 0
@@ -369,6 +448,8 @@ boot_bundle() {
     [ -f "$BUNDLE/LIST" ] || return 0
     local n v f deps
     while read -r n v f deps; do
+        valid_name "$n" || { warn "nama paket tidak valid di LIST: $n"; continue; }
+        valid_file "$f" || { warn "berkas paket tidak valid di LIST: $f"; continue; }
         [ -n "$n" ] && [ ! -f "$DB/$n/info" ] && [ -f "$BUNDLE/$f" ] || continue
         mkdir -p "$BDB/$n"
         printf 'name=%s\nversion=%s\nfile=%s\ndeps=%s\n' "$n" "$v" "$f" "$deps" > "$BDB/$n/info"
@@ -395,7 +476,7 @@ c=${1:-}; [ $# -gt 0 ] && shift
 mkdir -p "$DB" "$MNT" 2>/dev/null
 
 # satu proses spk pada satu waktu
-case "$c" in install|add|remove|rm|del|upgrade|update|boot|clean)
+case "$c" in install|add|i|remove|rm|del|upgrade|update|boot|clean|search|s|info)
     exec 9>"$MNT/.lock"; flock -n 9 || die "spk lain sedang berjalan" ;;
 esac
 

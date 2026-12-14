@@ -1,18 +1,66 @@
 #!/bin/sh
 # dipanggil udhcpc: atur IP, gateway, DNS
 RESOLV=/etc/resolv.conf
+
+# nilai dari server DHCP tidak dipercaya begitu saja: yang tidak valid
+# dilewati (dicatat ke stderr), tidak diberikan ke ip/resolv.conf
+valid_ipv4() {
+    case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+    printf '%s' "$1" | awk -F. '{ if (NF != 4) exit 1; for (i = 1; i <= 4; i++) if ($i == "" || $i < 0 || $i > 255) exit 1; exit 0 }'
+}
+valid_domain() {
+    case "$1" in ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
+}
+# mask dotted -> panjang prefix: hitung bit 1, harus rapat di awal (1 lalu 0)
+mask_to_prefix() {
+    printf '%s' "$1" | awk -F. '{ bits = ""; for (i = 1; i <= 4; i++) { v = $i + 0; for (b = 7; b >= 0; b--) bits = bits (int(v / (2^b)) % 2) } if (bits !~ /^1*0*$/) exit 1; c = 0; for (i = 1; i <= 32; i++) if (substr(bits, i, 1) == "1") c++; print c }'
+}
 case "$1" in
   deconfig) ip addr flush dev "$interface"; ip link set "$interface" up ;;
   bound|renew)
     ip addr flush dev "$interface"
-    ip addr add "$ip/${mask:-24}" ${broadcast:+broadcast $broadcast} dev "$interface"
-    if [ -n "$router" ]; then
+    # mask: angka prefix (mis. 24) dipakai apa adanya; mask dotted
+    # dikonversi ke prefix; kosong/tidak valid jatuh ke 24
+    prefix=24
+    if [ -n "${mask:-}" ]; then
+        case "$mask" in
+        *[!0-9]*)
+            if valid_ipv4 "$mask" && prefix=$(mask_to_prefix "$mask"); then
+                :
+            else
+                echo "udhcpc: mask tidak valid: $mask" >&2; prefix=24
+            fi ;;
+        *)
+            if [ "$mask" -le 32 ]; then prefix=$mask
+            else echo "udhcpc: mask tidak valid: $mask" >&2; fi ;;
+        esac
+    fi
+    if valid_ipv4 "${ip:-}"; then
+        bcast=
+        if [ -n "${broadcast:-}" ]; then
+            if valid_ipv4 "$broadcast"; then bcast="broadcast $broadcast"
+            else echo "udhcpc: broadcast tidak valid: $broadcast" >&2; fi
+        fi
+        ip addr add "$ip/$prefix" $bcast dev "$interface"
+    else
+        echo "udhcpc: ip tidak valid: ${ip:-}" >&2
+    fi
+    if [ -n "${router:-}" ]; then
         while ip route del default dev "$interface" 2>/dev/null; do :; done
-        for r in $router; do ip route add default via "$r" dev "$interface"; break; done
+        for r in $router; do
+            if valid_ipv4 "$r"; then ip route add default via "$r" dev "$interface"; break
+            else echo "udhcpc: router tidak valid: $r" >&2; fi
+        done
     fi
     : > $RESOLV
-    [ -n "$domain" ] && echo "search $domain" >> $RESOLV
-    for d in $dns; do echo "nameserver $d" >> $RESOLV; done
+    if [ -n "${domain:-}" ]; then
+        if valid_domain "$domain"; then echo "search $domain" >> $RESOLV
+        else echo "udhcpc: domain tidak valid: $domain" >&2; fi
+    fi
+    for d in ${dns:-}; do
+        if valid_ipv4 "$d"; then echo "nameserver $d" >> $RESOLV
+        else echo "udhcpc: dns tidak valid: $d" >&2; fi
+    done
     ;;
 esac
 exit 0
