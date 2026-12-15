@@ -220,10 +220,61 @@ void wm_config_save(void)
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
 }
 
+/* Wallpaper crossfade: the previous wallpaper is retained and blended out
+ * over WALL_FADE_MS by draw_wall_fade() (called from compose() right after
+ * the wall blit). When animations are off (senja_anim_off: SDE_NOANIM or
+ * headless) the switch is instant exactly as before and no retained copy is
+ * made, so headless snapshots keep their settled pixels. A second switch
+ * mid-fade retargets from the previous target wallpaper; the in-flight
+ * blend is dropped. */
+#define WALL_FADE_MS 350
+static Surface prev_wall;
+static long wall_fade_t0;
+static int wall_fade_active;
+
+
+static void wall_fade_clear(void)
+{
+    surf_free(&prev_wall);
+    wall_fade_active = 0;
+    wall_fade_t0 = 0;
+}
+
 void wm_set_wallpaper(int idx)
 {
     CFG.wallpaper = idx;
+    int fade = !senja_anim_off() && !headless && wall.px && wall.w > 0 && wall.h > 0;
+    if (fade && !surf_alloc(&prev_wall, wall.w, wall.h)) {
+        Rect clip = gfx_get_clip();
+        gfx_noclip(&prev_wall);
+        blit(&prev_wall, 0, 0, &wall, 0, 0, wall.w, wall.h);
+        gfx_clip(clip);
+        wall_fade_active = 1;
+    } else {
+        fade = 0;
+        wall_fade_clear();
+    }
     render_wallpaper(&wall, idx);
+    if (fade) wall_fade_t0 = now_ms();
+    wm_damage_all();
+}
+
+/* Blend the retained previous wallpaper over the new one by the eased
+ * fraction. Called from compose() immediately after the wall blit, so the
+ * current damage clip applies. While fading, damage the whole screen so
+ * the next frame continues the fade (render() snapshots the damage list
+ * before composing, so this re-queues a full repaint). On settle the
+ * retained surface is freed; the frame being composed already shows the
+ * new wallpaper opaque, so no extra repaint is needed. */
+static void draw_wall_fade(void)
+{
+    if (!wall_fade_active || !prev_wall.px) return;
+    long el = now_ms() - wall_fade_t0;
+    if (el >= WALL_FADE_MS) { wall_fade_clear(); return; }
+    float t = CLAMP(el / (float)WALL_FADE_MS, 0.f, 1.f);
+    float e = t * t * (3.f - 2.f * t);          /* smoothstep */
+    int alpha = (int)(255.f * (1.f - e) + .5f);
+    if (alpha > 0) blit_scaled(&scene, 0, 0, prev_wall.w, prev_wall.h, &prev_wall, alpha);
     wm_damage_all();
 }
 
@@ -275,6 +326,7 @@ Window *wm_open_bare(const AppClass *app, int x, int y, int fw, int fh, int popu
     w->min_h = SC(60);
     snprintf(w->title, sizeof w->title, "%s", app->name);
     if (surf_alloc(&w->surf, w->w, w->h)) { free(w); return NULL; }
+    w->anim_open = 1;       /* penerbangan AN_OPEN dimulai saat isinya pertama digambar (render) */
     w->dirty = 1;
     wins[nwin++] = w;
     menus_built = 0;
@@ -428,10 +480,127 @@ static const DockDef DOCK[] = {
     { DK_APP, IC_SETTINGS, "Pengaturan", &APP_SETTINGS, NULL },
 };
 
-typedef struct { DockDef def; float cx; int x, y, size; } DockSlot;
+typedef struct { DockDef def; float cx; int x, y, size; float disp; float env_from; int env_to, env_dur, env_on; long env_t0; } DockSlot;
 static DockSlot slots[32];
 static int nslots, dock_hover = -1, dock_in;
 static Rect dock_panel;
+
+/* ---- animasi tampilan lokal (dock, tooltip, InputBar) + overlay registry ----
+ * Dock memakai amplop finite ala Apple (dock_env_dur); overlay memakai slot
+ * registry AM_OVERLAY worker A. Semua fraksi dapat diinterupsi (retarget dari
+ * nilai tampil sekarang), dan senja_anim_off() (SDE_NOANIM/headless) selalu
+ * settle seketika ke target logis sehingga frame diam identik byte-per-byte. */
+enum { OV_OWNER_MENU = 1, OV_OWNER_SPOT, OV_OWNER_LP, OV_OWNER_SW, OV_OWNER_OSD };
+static int ov_slot_menu = -2, ov_slot_spot = -2, ov_slot_lp = -2, ov_slot_sw = -2, ov_slot_osd = -2;
+static int sw_prev_on;
+
+static int ov_slot(int *slot, int owner)
+{
+    if (*slot < -1) *slot = senja_anim_reg(AM_OVERLAY, owner, 0, NULL);
+    return *slot;
+}
+
+static void ov_target(int *slot, int owner, int open)
+{
+    int s = ov_slot(slot, owner);
+    if (s >= 0) senja_anim_set_target(s, 0, open ? 1.0 : 0.0);
+}
+
+/* fraksi tampil overlay; slot penuh/invalid = settle seketika ke target logis */
+static double ov_frac(int *slotp, int owner, int logical_open)
+{
+    if (senja_anim_off()) return logical_open ? 1.0 : 0.0;
+    int s = ov_slot(slotp, owner);
+    if (s < 0) return logical_open ? 1.0 : 0.0;
+    double f = senja_anim_get(s, 0);
+    if (f >= 0.9995) return 1.0;
+    if (f <= 0.0005) return 0.0;
+    return f;
+}
+
+/* warna dengan alfa dikali fraksi (identitas tepat pada f==1) */
+static u32 ov_al(u32 c, double f)
+{
+    if (f >= 1.0) return c;
+    int a = (int)((c >> 24) * f);
+    return ALPHA(c, a < 0 ? 0 : a > 255 ? 255 : a);
+}
+
+static int ov_ai(int a, double f) { return f >= 1.0 ? a : (int)(a * f); }
+
+/* persegi menyusut ke 92% di sekitar jangkar (ax,ay); f==1 persegi utuh */
+static Rect ov_scale(Rect b, double f, float ax, float ay)
+{
+    if (f >= 1.0) return b;
+    float s = (float)(0.92 + 0.08 * f);
+    int w = (int)lroundf(b.w * s), h = (int)lroundf(b.h * s);
+    return (Rect){ b.x + (int)lroundf((b.w - w) * ax), b.y + (int)lroundf((b.h - h) * ay), w, h };
+}
+
+static int ov_icon_sz(int sz, double f)
+{
+    return f >= 1.0 ? sz : MAX(1, (int)lroundf(sz * (0.92f + 0.08f * (float)f)));
+}
+
+/* durasi amplop dock (ms): floor(1 + 42*ln(1 + |delta_px|/2)) */
+static int dock_env_dur(float delta_px)
+{
+    int d = (int)floor(1.0 + 42.0 * log(1.0 + fabs((double)delta_px) / 2.0));
+    return d < 1 ? 1 : d;
+}
+
+static int dock_same_def(const DockDef *a, const DockDef *b)
+{
+    if (a->kind != b->kind || a->app != b->app || a->win != b->win) return 0;
+    if (!a->name || !b->name) return a->name == b->name;
+    return !strcmp(a->name, b->name);
+}
+
+/* label tooltip dock: tampil setelah TIP_DELAY_MS, pindah ikon langsung bila sudah tampil */
+#define TIP_DELAY_MS 180
+static char tip_label[64];
+static long tip_t0;
+static int tip_shown;
+
+/* InputBar: fraksi tumbuh IB_OPEN_MS setelah inputbar_start, tabel sisi per
+ * pointer (struct InputBar di sde.h tidak diubah). Host memakai
+ * inputbar_disp_h() untuk offset layout; inputbar_draw() menggambar pada
+ * fraksi yang sama dari rect penuh yang diterimanya. */
+#define IB_OPEN_MS 180
+#define IB_TAB_MAX 16
+static struct { InputBar *b; long t0; } ib_tab[IB_TAB_MAX];
+static int ib_ntab, ib_next;
+
+static void ib_register(InputBar *b)
+{
+    int i;
+    for (i = 0; i < ib_ntab; i++) if (ib_tab[i].b == b) break;
+    if (i == ib_ntab) {
+        if (ib_ntab < IB_TAB_MAX) i = ib_ntab++;
+        else i = ib_next++ % IB_TAB_MAX;
+        ib_tab[i].b = b;
+    }
+    ib_tab[i].t0 = now_ms();
+}
+
+static double ib_frac(InputBar *b)
+{
+    for (int i = 0; i < ib_ntab; i++) if (ib_tab[i].b == b) {
+        double p = (now_ms() - ib_tab[i].t0) / (double)IB_OPEN_MS;
+        if (p >= 1) return 1.0;
+        if (p <= 0) return 0.0;
+        double q = 1 - p;
+        return 1 - q * q * q;
+    }
+    return 1.0;
+}
+
+/* tinggi tampil InputBar dalam px: fraksi dari SC(36); penuh bila animasi mati */
+int inputbar_disp_h(InputBar *b)
+{
+    if (senja_anim_off()) return SC(36);
+    return (int)lroundf(SC(36) * ib_frac(b));
+}
 
 static Rect dock_zone(void)
 {
@@ -462,7 +631,11 @@ static void draw_letter_icon(Surface *dst, const char *name, int x, int y, int s
 
 static void dock_layout(void)
 {
+    DockSlot prev[32];
+    int nprev = nslots, used[32] = { 0 };
+    if (nprev > 0) memcpy(prev, slots, sizeof *slots * (size_t)nprev);
     int b = dock_base(), gap = SC(8), pad = dock_pad();
+    long now = now_ms();
     nslots = 0;
     for (int i = 0; i < COUNT(DOCK); i++) slots[nslots++].def = DOCK[i];
     /* aplikasi yang berjalan tapi tidak di-pin (mis. aplikasi Wayland): satu ikon per aplikasi */
@@ -488,7 +661,10 @@ static void dock_layout(void)
         slots[i].cx = x + b / 2.f;
         x += b + gap;
     }
-    /* perbesaran ala dock */
+    /* perbesaran ala dock: posisi pointer (cx) tetap langsung, jumlah
+     * perbesarannya dihaluskan amplop finite dari nilai tampil terakhir.
+     * Slot dicocokkan lintas rebuild lewat identitas (kind/app/win/nama),
+     * bukan indeks, karena slot berjalan/terminimalkan bergeser. */
     float range = b * 2.6f;
     int mag = CFG.magnify && dock_in;
     total = 0;
@@ -498,8 +674,38 @@ static void dock_layout(void)
             float d = fabsf(cur_x - slots[i].cx);
             if (d < range) f = (cosf(d / range * (float)M_PI) + 1) / 2;
         }
-        slots[i].size = (int)(b * (1 + 0.55f * f));
-        total += slots[i].size;
+        int logical = (int)(b * (1 + 0.55f * f));
+        DockSlot *s = &slots[i];
+        const DockSlot *pv = NULL;
+        for (int k = 0; k < nprev; k++)
+            if (!used[k] && dock_same_def(&prev[k].def, &s->def)) { pv = &prev[k]; used[k] = 1; break; }
+        if (senja_anim_off() || !pv) {
+            s->disp = s->env_from = logical;
+            s->env_to = logical; s->env_t0 = now; s->env_dur = 1; s->env_on = 1;
+        } else {
+            float cur = pv->disp;
+            if (pv->env_on && pv->env_dur > 0) {
+                float p = (now - pv->env_t0) / (float)pv->env_dur;
+                if (p >= 1) cur = pv->env_to;
+                else if (p > 0) cur = pv->env_from + (pv->env_to - pv->env_from) * (0.5f - 0.5f * cosf((float)M_PI * p));
+            }
+            if (!pv->env_on || logical != pv->env_to) {
+                s->env_from = cur; s->env_to = logical; s->env_t0 = now;
+                s->env_dur = dock_env_dur(logical - cur);
+            } else {
+                s->env_from = pv->env_from; s->env_to = pv->env_to;
+                s->env_t0 = pv->env_t0; s->env_dur = pv->env_dur;
+            }
+            s->env_on = 1;
+            float p = (now - s->env_t0) / (float)s->env_dur;
+            if (p >= 1) s->disp = logical;
+            else {
+                float e = 0.5f - 0.5f * cosf((float)M_PI * CLAMP(p, 0.f, 1.f));
+                s->disp = s->env_from + (s->env_to - s->env_from) * e;
+            }
+        }
+        s->size = (int)lroundf(s->disp);
+        total += s->size;
     }
     total += (nslots - 1) * gap + sepw;
     x = (SCR_W - total) / 2;
@@ -511,6 +717,9 @@ static void dock_layout(void)
         x += slots[i].size + gap;
     }
     dock_panel = (Rect){ (SCR_W - total) / 2 - pad * 2, SCR_H - SC(6) - dock_panel_h(), total + pad * 4, dock_panel_h() };
+    if (!senja_anim_off())
+        for (int i = 0; i < nslots; i++)
+            if (slots[i].disp != (float)slots[i].env_to) { wm_damage(dock_zone()); break; }
 }
 
 static void draw_dock(void)
@@ -548,13 +757,24 @@ static void draw_dock(void)
     }
     if (dock_hover >= 0 && dock_hover < nslots) {
         DockSlot *s = &slots[dock_hover];
-        const char *name = s->def.name;
-        int tw = text_width(FONT_UI, SC(13), name) + SC(20), th = SC(26);
-        int tx = CLAMP(s->x + s->size / 2 - tw / 2, SC(4), SCR_W - tw - SC(4)), ty = s->y - th - SC(10);
-        draw_shadow(&scene, tx, ty, tw, th, SC(6), SC(8), 50);
-        fill_rrect(&scene, tx, ty, tw, th, SC(6), T.menu_bg);
-        stroke_rrect(&scene, tx, ty, tw, th, SC(6), T.border);
-        text_draw_center(&scene, FONT_UI, SC(13), (Rect){ tx, ty, tw, th }, name, T.text);
+        const char *name = s->def.name ? s->def.name : "";
+        long now = now_ms();
+        if (strcmp(name, tip_label)) {
+            snprintf(tip_label, sizeof tip_label, "%s", name);
+            tip_t0 = (tip_shown || senja_anim_off()) ? now - TIP_DELAY_MS : now;
+        }
+        if (senja_anim_off() || now - tip_t0 >= TIP_DELAY_MS) {
+            tip_shown = 1;
+            int tw = text_width(FONT_UI, SC(13), name) + SC(20), th = SC(26);
+            int tx = CLAMP(s->x + s->size / 2 - tw / 2, SC(4), SCR_W - tw - SC(4)), ty = s->y - th - SC(10);
+            draw_shadow(&scene, tx, ty, tw, th, SC(6), SC(8), 50);
+            fill_rrect(&scene, tx, ty, tw, th, SC(6), T.menu_bg);
+            stroke_rrect(&scene, tx, ty, tw, th, SC(6), T.border);
+            text_draw_center(&scene, FONT_UI, SC(13), (Rect){ tx, ty, tw, th }, name, T.text);
+        }
+    } else {
+        tip_label[0] = 0;
+        tip_shown = 0;
     }
 }
 
@@ -625,7 +845,7 @@ static void dock_click(int i)
 /* ------------------------------------------------------------ menu */
 static Menu menus[12];
 static Rect menu_rects[12];
-static int nmenus, menu_open = -1, menu_hover = -1;
+static int nmenus, menu_open = -1, menu_hover = -1, menu_last = -1;
 static Rect status_search, status_vol, status_net;
 
 /* ---- audio, kecerahan, OSD -------------------------------------------- */
@@ -642,6 +862,7 @@ static void osd_show(int kind, int val, int muted)
 {
     OSD.kind = kind; OSD.val = val; OSD.muted = muted;
     OSD.until = now_ms() + 1500;
+    ov_target(&ov_slot_osd, OV_OWNER_OSD, 1);   /* retrigger: retarget dari alfa sekarang */
     wm_damage(rect_inflate(osd_box(), SC(40)));
     wm_damage((Rect){ SCR_W / 2, 0, SCR_W / 2, MB_H });
 }
@@ -730,10 +951,15 @@ static void draw_sun(Surface *s, float cx, float cy, float k, u32 c)
 static void draw_osd(void)
 {
     if (!OSD.until) return;
+    if (!senja_anim_off() && now_ms() >= OSD.until - 400)
+        ov_target(&ov_slot_osd, OV_OWNER_OSD, 0);   /* fade-out menjelang kedaluwarsa */
+    double f = ov_frac(&ov_slot_osd, OV_OWNER_OSD, 1);
+    if (f <= 0.001) return;
     Rect b = osd_box();
-    draw_shadow(&scene, b.x, b.y, b.w, b.h, SC(22), SC(30), 70);
-    fill_rrect(&scene, b.x, b.y, b.w, b.h, SC(22), T.dark ? ARGB(225, 40, 40, 44) : ARGB(220, 236, 236, 240));
-    u32 c = T.dark ? ARGB(235, 255, 255, 255) : ARGB(220, 30, 30, 36);
+    draw_shadow(&scene, b.x, b.y, b.w, b.h, SC(22), SC(30), ov_ai(70, f));
+    fill_rrect(&scene, b.x, b.y, b.w, b.h, SC(22), ov_al(T.dark ? ARGB(225, 40, 40, 44) : ARGB(220, 236, 236, 240), f));
+    u32 c0 = T.dark ? ARGB(235, 255, 255, 255) : ARGB(220, 30, 30, 36);
+    u32 c = ov_al(c0, f);
     float cx = b.x + b.w / 2.f, cy = b.y + SC(80);
     if (OSD.kind == 1) draw_speaker(&scene, cx - SC(6), cy, SC(4.2f), OSD.val, OSD.muted, c);
     else draw_sun(&scene, cx, cy, SC(3.6f), c);
@@ -741,7 +967,7 @@ static void draw_osd(void)
     int sw = (bw - gap * (segs - 1)) / segs;
     int lit = OSD.muted ? 0 : (OSD.val * segs + 50) / 100;
     for (int i = 0; i < segs; i++)
-        fill_rect(&scene, bx + i * (sw + gap), by, sw, bh, i < lit ? c : ALPHA(c, 45));
+        fill_rect(&scene, bx + i * (sw + gap), by, sw, bh, i < lit ? c : ov_al(ALPHA(c0, 45), f));
 }
 
 /* jaringan: Wi-Fi (kekuatan sinyal dari /proc/net/wireless) atau kabel */
@@ -857,31 +1083,38 @@ static Rect menu_box(int mi)
 
 static void draw_menu(void)
 {
-    if (menu_open < 0) return;
-    Rect b = menu_box(menu_open);
-    Menu *m = &menus[menu_open];
-    draw_shadow(&scene, b.x, b.y, b.w, b.h, SC(8), SC(20), 70);
-    fill_rrect(&scene, b.x, b.y, b.w, b.h, SC(8), T.menu_bg);
-    stroke_rrect(&scene, b.x, b.y, b.w, b.h, SC(8), T.border);
+    int mi = menu_open >= 0 ? menu_open : menu_last;
+    if (mi < 0) return;
+    double f = ov_frac(&ov_slot_menu, OV_OWNER_MENU, menu_open >= 0);
+    if (f <= 0.001) return;
+    Rect b = menu_box(mi);
+    Rect db = ov_scale(b, f, 0.f, 0.f);   /* jangkar bilah menu */
+    Rect saveclip = gfx_get_clip();
+    Menu *m = &menus[mi];
+    draw_shadow(&scene, db.x, db.y, db.w, db.h, SC(8), SC(20), ov_ai(70, f));
+    fill_rrect(&scene, db.x, db.y, db.w, db.h, SC(8), ov_al(T.menu_bg, f));
+    stroke_rrect(&scene, db.x, db.y, db.w, db.h, SC(8), ov_al(T.border, f));
+    if (f < 1.0) gfx_clip(rect_isect(saveclip, db));
     int y = b.y + SC(5);
     for (int i = 0; i < m->n; i++) {
         MenuItem *it = &m->items[i];
         int h = menu_item_h(it);
         if (it->flags & MI_SEP) {
-            fill_rect(&scene, b.x + SC(10), y + h / 2, b.w - SC(20), 1, T.sep);
+            fill_rect(&scene, b.x + SC(10), y + h / 2, b.w - SC(20), 1, ov_al(T.sep, f));
         } else {
             int hot = i == menu_hover && !(it->flags & MI_DISABLED);
-            if (hot) fill_rrect(&scene, b.x + SC(5), y, b.w - SC(10), h, SC(5), T.accent);
-            u32 c = (it->flags & MI_DISABLED) ? T.text2 : hot ? T.sel_text : T.text;
+            if (hot) fill_rrect(&scene, b.x + SC(5), y, b.w - SC(10), h, SC(5), ov_al(T.accent, f));
+            u32 c = ov_al((it->flags & MI_DISABLED) ? T.text2 : hot ? T.sel_text : T.text, f);
             if (it->flags & MI_CHECKED) text_draw_mid(&scene, FONT_UI, SC(13), b.x + SC(12), y, h, "\xE2\x9C\x93", c);
             text_draw_fit(&scene, FONT_UI, SC(13), b.x + SC(28), y, h, b.w - SC(40), it->label, c);
             if (it->shortcut) {
                 int sw = text_width(FONT_UI, SC(12), it->shortcut);
-                text_draw_mid(&scene, FONT_UI, SC(12), b.x + b.w - SC(16) - sw, y, h, it->shortcut, hot ? c : T.text2);
+                text_draw_mid(&scene, FONT_UI, SC(12), b.x + b.w - SC(16) - sw, y, h, it->shortcut, hot ? c : ov_al(T.text2, f));
             }
         }
         y += h;
     }
+    gfx_clip(saveclip);
 }
 
 static int menu_item_at(int mi, int x, int y)
@@ -902,6 +1135,8 @@ static void menu_close(void)
     if (menu_open >= 0) {
         wm_damage(rect_inflate(menu_box(menu_open), SC(24)));
         wm_damage((Rect){ 0, 0, SCR_W, MB_H });
+        menu_last = menu_open;   /* tetap digambar selama menutup */
+        ov_target(&ov_slot_menu, OV_OWNER_MENU, 0);
     }
     menu_open = -1;
     menu_hover = -1;
@@ -910,9 +1145,20 @@ static void menu_close(void)
 static void menu_show(int mi)
 {
     if (mi == menu_open) return;
-    menu_close();
+    int was = menu_open >= 0;
+    double f = ov_frac(&ov_slot_menu, OV_OWNER_MENU, was);
+    if (was) {
+        wm_damage(rect_inflate(menu_box(menu_open), SC(24)));
+        wm_damage((Rect){ 0, 0, SCR_W, MB_H });
+    }
     menu_open = mi;
+    menu_last = mi;
     menu_hover = -1;
+    if (!senja_anim_off() && was && f > 0.05) {
+        int s = ov_slot(&ov_slot_menu, OV_OWNER_MENU);
+        if (s >= 0) senja_anim_set_display(s, 0, f * 0.7);   /* ganti-menu-saat-terbuka: fade pendek */
+    }
+    ov_target(&ov_slot_menu, OV_OWNER_MENU, 1);
     wm_damage(rect_inflate(menu_box(mi), SC(24)));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
 }
@@ -1273,6 +1519,7 @@ void wm_spotlight(void)
     if (SP.open) {
         wm_damage(rect_inflate(spot_box(), SC(40)));
         SP.open = 0;
+        ov_target(&ov_slot_spot, OV_OWNER_SPOT, 0);
         return;
     }
     menu_close();
@@ -1285,6 +1532,7 @@ void wm_spotlight(void)
     index_dir(h ? h : "/root", 0);
     scan_ext_apps();
     SP.open = 1;
+    ov_target(&ov_slot_spot, OV_OWNER_SPOT, 1);
     inputbar_start(&SP.in, 0, "", "");
     spot_update();
     wm_damage(rect_inflate(spot_box(), SC(40)));
@@ -1308,40 +1556,46 @@ static void spot_run(int i)
 
 static void draw_spotlight(void)
 {
-    if (!SP.open) return;
+    double f = ov_frac(&ov_slot_spot, OV_OWNER_SPOT, SP.open);
+    if (f <= 0.001) return;
     Rect b = spot_box();
+    Rect db = ov_scale(b, f, .5f, 0.f);   /* jangkar tepi atas-tengah */
+    Rect saveclip = gfx_get_clip();
     int r = SC(14);
-    draw_shadow(&scene, b.x, b.y, b.w, b.h, r, SC(40), 110);
-    fill_rrect(&scene, b.x, b.y, b.w, b.h, r, T.dark ? ARGB(245, 38, 38, 42) : ARGB(248, 248, 248, 250));
-    stroke_rrect(&scene, b.x, b.y, b.w, b.h, r, T.border);
+    draw_shadow(&scene, db.x, db.y, db.w, db.h, r, SC(40), ov_ai(110, f));
+    fill_rrect(&scene, db.x, db.y, db.w, db.h, r, ov_al(T.dark ? ARGB(245, 38, 38, 42) : ARGB(248, 248, 248, 250), f));
+    stroke_rrect(&scene, db.x, db.y, db.w, db.h, r, ov_al(T.border, f));
+    if (f < 1.0) gfx_clip(rect_isect(saveclip, db));
     int cy = b.y + SC(28);
-    stroke_circle(&scene, b.x + SC(26), cy - SC(2), SC(8), SC(2.2f), T.text2);
-    draw_line(&scene, b.x + SC(32), cy + SC(4), b.x + SC(38), cy + SC(10), SC(2.6f), T.text2);
+    stroke_circle(&scene, b.x + SC(26), cy - SC(2), SC(8), SC(2.2f), ov_al(T.text2, f));
+    draw_line(&scene, b.x + SC(32), cy + SC(4), b.x + SC(38), cy + SC(10), SC(2.6f), ov_al(T.text2, f));
     Rect ir = { b.x + SC(48), b.y, b.w - SC(60), SC(56) };
-    if (!SP.in.text[0]) text_draw_mid(&scene, FONT_UI, SC(22), ir.x, ir.y, ir.h, "Pencarian Senja", T.text2);
-    int tw = text_draw_mid(&scene, FONT_UI, SC(22), ir.x, ir.y, ir.h, SP.in.text, T.text);
+    if (!SP.in.text[0]) text_draw_mid(&scene, FONT_UI, SC(22), ir.x, ir.y, ir.h, "Pencarian Senja", ov_al(T.text2, f));
+    int tw = text_draw_mid(&scene, FONT_UI, SC(22), ir.x, ir.y, ir.h, SP.in.text, ov_al(T.text, f));
     int cx = ir.x + text_width_n(FONT_UI, SC(22), SP.in.text, SP.in.cur);
     (void)tw;
-    fill_rect(&scene, cx + 1, ir.y + SC(16), SC(2), SC(26), T.accent);
-    if (!SP.nres) return;
-    fill_rect(&scene, b.x, b.y + SC(56), b.w, 1, T.sep);
+    fill_rect(&scene, cx + 1, ir.y + SC(16), SC(2), SC(26), ov_al(T.accent, f));
+    if (!SP.nres) { gfx_clip(saveclip); return; }
+    fill_rect(&scene, b.x, b.y + SC(56), b.w, 1, ov_al(T.sep, f));
+    int isz = ov_icon_sz(SC(32), f);
     int y = b.y + SC(60);
     for (int i = 0; i < SP.nres; i++) {
         Result *rs = &SP.res[i];
         int hot = i == SP.sel;
-        if (hot) fill_rrect(&scene, b.x + SC(6), y, b.w - SC(12), SC(44), SC(8), T.accent);
-        if (rs->icon >= 0) draw_icon(&scene, rs->icon, b.x + SC(14), y + SC(6), SC(32));
-        else if (rs->icon == -2) draw_letter_icon(&scene, rs->title, b.x + SC(14), y + SC(6), SC(32));
+        if (hot) fill_rrect(&scene, b.x + SC(6), y, b.w - SC(12), SC(44), SC(8), ov_al(T.accent, f));
+        if (rs->icon >= 0) draw_icon(&scene, rs->icon, b.x + SC(14) + (SC(32) - isz) / 2, y + SC(6) + (SC(32) - isz) / 2, isz);
+        else if (rs->icon == -2) draw_letter_icon(&scene, rs->title, b.x + SC(14) + (SC(32) - isz) / 2, y + SC(6) + (SC(32) - isz) / 2, isz);
         else {
             struct stat st;
             int dir = !stat(rs->path, &st) && S_ISDIR(st.st_mode);
-            draw_file_icon(&scene, b.x + SC(14), y + SC(6), SC(32), dir, rs->title);
+            draw_file_icon(&scene, b.x + SC(14) + (SC(32) - isz) / 2, y + SC(6) + (SC(32) - isz) / 2, isz, dir, rs->title);
         }
-        u32 tc = hot ? T.sel_text : T.text, sc = hot ? ARGB(200, 255, 255, 255) : T.text2;
+        u32 tc = ov_al(hot ? T.sel_text : T.text, f), sc = ov_al(hot ? ARGB(200, 255, 255, 255) : T.text2, f);
         text_draw_fit(&scene, FONT_UI_BOLD, SC(14), b.x + SC(56), y + SC(4), SC(20), b.w - SC(70), rs->title, tc);
         text_draw_fit(&scene, FONT_UI, SC(12), b.x + SC(56), y + SC(22), SC(18), b.w - SC(70), rs->sub, sc);
         y += SC(44);
     }
+    gfx_clip(saveclip);
 }
 
 static void spot_key(Event *e)
@@ -1498,7 +1752,7 @@ static Rect lp_dot(int p)
 void wm_launchpad(void)
 {
     wm_damage((Rect){ 0, 0, SCR_W, SCR_H });
-    if (LP.open) { LP.open = 0; return; }
+    if (LP.open) { LP.open = 0; ov_target(&ov_slot_lp, OV_OWNER_LP, 0); return; }
     menu_close();
     if (SP.open) wm_spotlight();
     SW.on = 0;
@@ -1506,6 +1760,7 @@ void wm_launchpad(void)
     inputbar_start(&LP.in, 0, "", "");
     lp_filter();
     LP.open = 1;
+    ov_target(&ov_slot_lp, OV_OWNER_LP, 1);
 }
 
 static void lp_run(int i)
@@ -1530,20 +1785,21 @@ static void lp_set_page(int p)
 
 static void draw_launchpad(void)
 {
-    if (!LP.open) return;
-    fill_rect(&scene, 0, 0, SCR_W, SCR_H, ARGB(185, 14, 12, 24));
+    double f = ov_frac(&ov_slot_lp, OV_OWNER_LP, LP.open);
+    if (f <= 0.001) return;
+    fill_rect(&scene, 0, 0, SCR_W, SCR_H, ov_al(ARGB(185, 14, 12, 24), f));
     /* kotak cari */
     int sw = SC(280), sh = SC(34), sx = (SCR_W - sw) / 2, sy = SC(48);
-    fill_rrect(&scene, sx, sy, sw, sh, SC(9), ARGB(45, 255, 255, 255));
-    stroke_rrect(&scene, sx, sy, sw, sh, SC(9), ARGB(60, 255, 255, 255));
-    u32 dim = ARGB(160, 255, 255, 255);
+    fill_rrect(&scene, sx, sy, sw, sh, SC(9), ov_al(ARGB(45, 255, 255, 255), f));
+    stroke_rrect(&scene, sx, sy, sw, sh, SC(9), ov_al(ARGB(60, 255, 255, 255), f));
+    u32 dim = ov_al(ARGB(160, 255, 255, 255), f);
     stroke_circle(&scene, sx + SC(19), sy + sh / 2 - SC(1), SC(5.5f), SC(1.6f), dim);
     draw_line(&scene, sx + SC(23), sy + sh / 2 + SC(3), sx + SC(27), sy + sh / 2 + SC(7), SC(1.8f), dim);
     int tx = sx + SC(36);
     if (!LP.in.text[0]) text_draw_mid(&scene, FONT_UI, SC(15), tx, sy, sh, "Cari aplikasi", dim);
-    text_draw_mid(&scene, FONT_UI, SC(15), tx, sy, sh, LP.in.text, HEX(0xFFFFFF));
+    text_draw_mid(&scene, FONT_UI, SC(15), tx, sy, sh, LP.in.text, ov_al(HEX(0xFFFFFF), f));
     int cx = tx + text_width_n(FONT_UI, SC(15), LP.in.text, LP.in.cur);
-    fill_rect(&scene, cx + 1, sy + SC(8), SC(2), sh - SC(16), HEX(0xFFFFFF));
+    fill_rect(&scene, cx + 1, sy + SC(8), SC(2), sh - SC(16), ov_al(HEX(0xFFFFFF), f));
 
     LGrid g = lp_grid();
     int per = g.cols * g.rows;
@@ -1556,28 +1812,29 @@ static void draw_launchpad(void)
         Rect c = lp_cell(k);
         if (i == LP.sel || i == LP.hover)
             fill_rrect(&scene, c.x + SC(14), c.y - SC(6), c.w - SC(28), c.h - SC(4), SC(14),
-                       i == LP.sel ? ARGB(70, 255, 255, 255) : ARGB(36, 255, 255, 255));
+                       ov_al(i == LP.sel ? ARGB(70, 255, 255, 255) : ARGB(36, 255, 255, 255), f));
         int ix = c.x + (c.w - g.icon) / 2, iy = c.y + SC(4);
-        if (a->icon >= 0) draw_icon(&scene, a->icon, ix, iy, g.icon);
-        else draw_letter_icon(&scene, a->name, ix, iy, g.icon);
+        int isz = ov_icon_sz(g.icon, f), ioff = (g.icon - isz) / 2;
+        if (a->icon >= 0) draw_icon(&scene, a->icon, ix + ioff, iy + ioff, isz);
+        else draw_letter_icon(&scene, a->name, ix + ioff, iy + ioff, isz);
         if (a->term) {                  /* lencana: program terminal */
-            int b = g.icon * 2 / 5, bx = ix + g.icon - b + SC(4), by = iy + g.icon - b + SC(4);
-            fill_rrect(&scene, bx, by, b, b, b / 4, HEX(0x1B1B21));
-            stroke_rrect(&scene, bx, by, b, b, b / 4, ARGB(90, 255, 255, 255));
-            text_draw_center(&scene, FONT_MONO_BOLD, b * 2 / 5, (Rect){ bx, by, b, b }, ">_", HEX(0x7CF29A));
+            int b = g.icon * 2 / 5, bx = ix + ioff + isz - b + SC(4), by = iy + ioff + isz - b + SC(4);
+            fill_rrect(&scene, bx, by, b, b, b / 4, ov_al(HEX(0x1B1B21), f));
+            stroke_rrect(&scene, bx, by, b, b, b / 4, ov_al(ARGB(90, 255, 255, 255), f));
+            text_draw_center(&scene, FONT_MONO_BOLD, b * 2 / 5, (Rect){ bx, by, b, b }, ">_", ov_al(HEX(0x7CF29A), f));
         }
         int nw = text_width(FONT_UI, SC(13), a->name), maxw = c.w - SC(16);
         int nx = c.x + (c.w - MIN(nw, maxw)) / 2;
-        text_draw_fit(&scene, FONT_UI, SC(13), nx, iy + g.icon + SC(8), SC(20), maxw, a->name, HEX(0xFFFFFF));
+        text_draw_fit(&scene, FONT_UI, SC(13), nx, iy + g.icon + SC(8), SC(20), maxw, a->name, ov_al(HEX(0xFFFFFF), f));
     }
     int np = lp_pages();
     if (np > 1)
         for (int p = 0; p < np; p++) {
             Rect d = lp_dot(p);
-            fill_circle(&scene, d.x + d.w / 2.f, d.y + d.h / 2.f, SC(3.5f), p == LP.page ? HEX(0xFFFFFF) : ARGB(90, 255, 255, 255));
+            fill_circle(&scene, d.x + d.w / 2.f, d.y + d.h / 2.f, SC(3.5f), ov_al(p == LP.page ? HEX(0xFFFFFF) : ARGB(90, 255, 255, 255), f));
         }
     text_draw_center(&scene, FONT_UI, SC(12), (Rect){ 0, lp_bottom() - SC(26), SCR_W, SC(24) },
-                     "Tambah aplikasi:  flatpak install flathub NAMA   \xC2\xB7   spk install NAMA", ARGB(120, 255, 255, 255));
+                     "Tambah aplikasi:  flatpak install flathub NAMA   \xC2\xB7   spk install NAMA", ov_al(ARGB(120, 255, 255, 255), f));
 }
 
 static void lp_key(Event *e)
@@ -1676,21 +1933,27 @@ static int icon_of(const AppClass *a)
 
 static void draw_switcher(void)
 {
-    if (!SW.on) return;
+    double f = ov_frac(&ov_slot_sw, OV_OWNER_SW, SW.on);
+    if (f <= 0.001) return;
     Rect b = switch_box();
-    draw_shadow(&scene, b.x, b.y, b.w, b.h, SC(18), SC(30), 90);
-    fill_rrect(&scene, b.x, b.y, b.w, b.h, SC(18), T.dark ? ARGB(230, 40, 40, 44) : ARGB(225, 240, 240, 244));
+    Rect db = ov_scale(b, f, .5f, .5f);   /* jangkar tengah */
+    Rect saveclip = gfx_get_clip();
+    draw_shadow(&scene, db.x, db.y, db.w, db.h, SC(18), SC(30), ov_ai(90, f));
+    fill_rrect(&scene, db.x, db.y, db.w, db.h, SC(18), ov_al(T.dark ? ARGB(230, 40, 40, 44) : ARGB(225, 240, 240, 244), f));
+    if (f < 1.0) gfx_clip(rect_isect(saveclip, db));
     int n = switch_count(), cell = SC(110);
+    int isz = ov_icon_sz(SC(72), f);
     int x = b.x + (b.w - n * cell) / 2;
     for (int i = 0; i < n; i++) {
         Window *w = switch_list(i);
         int cx = x + i * cell;
-        if (i == SW.sel) fill_rrect(&scene, cx + SC(8), b.y + SC(14), cell - SC(16), cell - SC(10), SC(12), T.dark ? ARGB(70, 255, 255, 255) : ARGB(40, 0, 0, 0));
-        if (w->app->raw_key) draw_letter_icon(&scene, win_appname(w), cx + (cell - SC(72)) / 2, b.y + SC(24), SC(72));
-        else draw_icon(&scene, icon_of(w->app), cx + (cell - SC(72)) / 2, b.y + SC(24), SC(72));
+        if (i == SW.sel) fill_rrect(&scene, cx + SC(8), b.y + SC(14), cell - SC(16), cell - SC(10), SC(12), ov_al(T.dark ? ARGB(70, 255, 255, 255) : ARGB(40, 0, 0, 0), f));
+        if (w->app->raw_key) draw_letter_icon(&scene, win_appname(w), cx + (cell - SC(72)) / 2 + (SC(72) - isz) / 2, b.y + SC(24) + (SC(72) - isz) / 2, isz);
+        else draw_icon(&scene, icon_of(w->app), cx + (cell - SC(72)) / 2 + (SC(72) - isz) / 2, b.y + SC(24) + (SC(72) - isz) / 2, isz);
         if (i == SW.sel)
-            text_draw_fit(&scene, FONT_UI, SC(12), cx + SC(6), b.y + SC(116), SC(20), cell - SC(12), w->title, T.text);
+            text_draw_fit(&scene, FONT_UI, SC(12), cx + SC(6), b.y + SC(116), SC(20), cell - SC(12), w->title, ov_al(T.text, f));
     }
+    gfx_clip(saveclip);
 }
 
 /* ------------------------------------------------------------ kursor */
@@ -1850,31 +2113,225 @@ static void draw_window(Window *w, int active) { draw_window_ex(w, active, 1); }
  * Buka/tutup: membesar/mengecil sedikit sambil memudar. Minimalkan/pulihkan: terbang
  * ke/dari ikonnya di dock. Yang dianimasikan adalah gambar jendela (bingkai + isi) yang
  * diambil sekali; jendela aslinya disembunyikan sampai animasi selesai (buka/pulihkan)
- * atau sudah ditutup (tutup), jadi aplikasi tidak menunggu. SDE_NOANIM=1 mematikannya. */
+ * atau sudah ditutup (tutup), jadi aplikasi tidak menunggu. SDE_NOANIM=1 mematikannya.
+ * Semua penerbangan berjalan sebagai slot AM_WINDOW pada registry spring di bawah
+ * (senja_anim_*); slot generik lain (dock/overlay/widget) memakai registry yang sama. */
+/* Registry spring: slot generik (dock/overlay/widget) berumur panjang dan
+ * dipertahankan setelah selesai agar bisa di-retarget; slot penerbangan
+ * jendela (is_flight) dilepas begitu selesai. */
+#define SENJA_ANIM_MAX 128
+#define SENJA_ANIM_FLIGHT_MAX 8
+#define SENJA_SPRING_DT_MS 10
+#define SENJA_SPRING_FAILSAFE_MS 2000
+#define SENJA_SPRING_NAXES 5
+
 typedef struct {
-    int kind;
-    Window *win;            /* buka/pulihkan: jendela yang disembunyikan selama animasi */
+    int in_use;
+    AnimKind kind;
+    int owner_id, sub_id;
+    void *owner_ptr;
+    SenjaSpring spr[SENJA_SPRING_NAXES];
+    long t_start;           /* saat slot mulai bergerak (batas failsafe) */
+    int is_flight;          /* spr = x,y,w,h,alpha dari snapshot jendela */
+    int win_kind;           /* AN_* */
+    Window *win;            /* hanya dibandingkan: jendela CLOSE bisa sudah di-reap */
     int win_id;
-    Surface img;
-    Rect from, to;          /* bingkai awal dan akhir */
-    long t0;
-    int dur, active;
+    Surface img;            /* snapshot penerbangan */
     Rect last;              /* daerah yang digambar frame lalu (termasuk bayangan) */
-} Anim;
-#define ANIM_MAX 8
-static Anim anims[ANIM_MAX];
-static int nanim, anim_off = -1;
+    int bare;
+    int shadow_active;
+} AnimSlot;
+
+static AnimSlot anim_slots[SENJA_ANIM_MAX];
+
+int senja_anim_off(void)
+{
+    static int cached = -1;
+    if (cached < 0) cached = getenv("SDE_NOANIM") != NULL;
+    return cached || headless;
+}
+
+int senja_anim_axes(AnimKind kind)
+{
+    return kind == AM_WINDOW ? 5 : kind == AM_DOCK || kind == AM_OVERLAY || kind == AM_WIDGET ? 1 : 0;
+}
+
+static int anim_slot_valid(int slot) { return slot >= 0 && slot < SENJA_ANIM_MAX && anim_slots[slot].in_use; }
+
+static void anim_eps(const AnimSlot *s, int axis, double *eps, double *veps)
+{
+    if (s->kind == AM_WINDOW && axis < 4) { *eps = 0.5; *veps = 10.0; }
+    else { *eps = 0.001; *veps = 0.02; }
+}
+
+static int spring_done(const AnimSlot *s, int axis)
+{
+    double eps, veps;
+    anim_eps(s, axis, &eps, &veps);
+    return fabs(s->spr[axis].pos - s->spr[axis].anchor) <= eps && fabs(s->spr[axis].vel) <= veps;
+}
+
+static int anim_slot_settled(const AnimSlot *s)
+{
+    int n = senja_anim_axes(s->kind);
+    for (int i = 0; i < n; i++) if (!spring_done(s, i)) return 0;
+    return 1;
+}
+
+static void spring_snap(SenjaSpring *sp) { sp->pos = sp->anchor; sp->vel = 0; sp->running = 0; }
+
+static void anim_slot_drop(AnimSlot *s)
+{
+    if (s->is_flight) surf_free(&s->img);
+    memset(s, 0, sizeof *s);
+}
+
+void senja_anim_init(void)
+{
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) anim_slot_drop(&anim_slots[i]);
+}
+
+int senja_anim_reg(AnimKind kind, int owner_id, int sub_id, void *owner_ptr)
+{
+    if (senja_anim_axes(kind) <= 0) return -1;
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) {
+        AnimSlot *s = &anim_slots[i];
+        if (s->in_use && s->kind == kind && s->owner_id == owner_id && s->sub_id == sub_id) {
+            s->owner_ptr = owner_ptr;       /* slot yang sama: springnya diteruskan */
+            return i;
+        }
+    }
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) {
+        AnimSlot *s = &anim_slots[i];
+        if (s->in_use) continue;
+        memset(s, 0, sizeof *s);
+        s->in_use = 1;
+        s->kind = kind;
+        s->owner_id = owner_id;
+        s->sub_id = sub_id;
+        s->owner_ptr = owner_ptr;
+        s->t_start = now_ms();
+        for (int a = 0; a < senja_anim_axes(kind); a++) {
+            s->spr[a].sc = 600;             /* bawaan: wn ~24,5 rad/s, hampir kritis */
+            s->spr[a].damp = 47;
+            s->spr[a].t0 = now_ms();
+        }
+        return i;
+    }
+    return -1;                              /* penuh: pemakai harus selesai seketika */
+}
+
+static void anim_slot_kicked(AnimSlot *s, int was_settled)
+{
+    if (was_settled && !anim_slot_settled(s)) s->t_start = now_ms();
+}
+
+void senja_anim_set_target(int slot, int axis, double target)
+{
+    if (!anim_slot_valid(slot) || axis < 0 || axis >= senja_anim_axes(anim_slots[slot].kind)) return;
+    AnimSlot *s = &anim_slots[slot];
+    SenjaSpring *sp = &s->spr[axis];
+    int was = anim_slot_settled(s);
+    sp->anchor = target;
+    if (senja_anim_off()) { spring_snap(sp); sp->t0 = now_ms(); return; }
+    if (!sp->running) sp->t0 = now_ms();    /* sedang bergerak: jam integrasi & momentum tak direset */
+    if (spring_done(s, axis)) spring_snap(sp); else sp->running = 1;
+    anim_slot_kicked(s, was);
+}
+
+void senja_anim_set_display(int slot, int axis, double display)
+{
+    if (!anim_slot_valid(slot) || axis < 0 || axis >= senja_anim_axes(anim_slots[slot].kind)) return;
+    AnimSlot *s = &anim_slots[slot];
+    SenjaSpring *sp = &s->spr[axis];
+    int was = anim_slot_settled(s);
+    sp->pos = display;
+    sp->vel = 0;
+    sp->t0 = now_ms();
+    if (senja_anim_off()) { spring_snap(sp); return; }   /* tampilan selalu = target */
+    if (spring_done(s, axis)) spring_snap(sp); else sp->running = 1;
+    anim_slot_kicked(s, was);
+}
+
+double senja_anim_get(int slot, int axis)
+{
+    if (!anim_slot_valid(slot) || axis < 0 || axis >= senja_anim_axes(anim_slots[slot].kind)) return 0;
+    return anim_slots[slot].spr[axis].pos;
+}
+
+int senja_anim_settled(int slot)
+{
+    if (!anim_slot_valid(slot)) return 1;
+    return anim_slot_settled(&anim_slots[slot]);
+}
+
+static Rect anim_area(Rect r) { return (Rect){ r.x - SC(32), r.y - SC(24), r.w + SC(64), r.h + SC(64) }; }
+
+static Rect rect_scale_c(Rect r, float k)
+{
+    int w = (int)lroundf(r.w * k), h = (int)lroundf(r.h * k);
+    return (Rect){ r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h };
+}
+
+static Rect flight_rect(const AnimSlot *s)
+{
+    return (Rect){ (int)lround(s->spr[0].pos), (int)lround(s->spr[1].pos),
+                   MAX((int)lround(s->spr[2].pos), 0), MAX((int)lround(s->spr[3].pos), 0) };
+}
+
+static int flight_alpha(const AnimSlot *s) { return (int)(CLAMP(s->spr[4].pos, 0.0, 1.0) * 255); }
+
+static Window *anim_owner_window(const AnimSlot *s)
+{
+    for (int i = 0; i < nwin; i++) if (wins[i]->id == s->owner_id) return wins[i];
+    return NULL;
+}
+
+static Rect anim_slot_damage_rect(const AnimSlot *s)
+{
+    switch (s->kind) {
+    case AM_WINDOW:
+        if (s->is_flight) return rect_union(anim_area(flight_rect(s)), s->last);
+        { Window *w = anim_owner_window(s); return w ? shadow_rect(w) : (Rect){ 0, 0, SCR_W, SCR_H }; }
+    case AM_DOCK:
+        return dock_zone();
+    case AM_WIDGET: {
+        Window *w = anim_owner_window(s);
+        return w ? shadow_rect(w) : (Rect){ 0, 0, SCR_W, SCR_H };
+    }
+    default:                                    /* overlay: seluruh layar */
+        return (Rect){ 0, 0, SCR_W, SCR_H };
+    }
+}
+
+void senja_anim_damage(int slot)
+{
+    if (!anim_slot_valid(slot)) return;
+    wm_damage(anim_slot_damage_rect(&anim_slots[slot]));
+}
+
+void senja_anim_frame_pending(int *any)
+{
+    if (!any) return;
+    *any = 0;
+    for (int i = 0; i < SENJA_ANIM_MAX; i++)
+        if (anim_slots[i].in_use && !anim_slot_settled(&anim_slots[i])) { *any = 1; return; }
+}
 
 static int anim_hides(const Window *w)
 {
-    for (int i = 0; i < nanim; i++)
-        if (anims[i].win == w && anims[i].win_id == w->id && (anims[i].kind == AN_OPEN || anims[i].kind == AN_RESTORE)) return 1;
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) {
+        const AnimSlot *s = &anim_slots[i];
+        if (s->in_use && s->is_flight && s->win == w && s->win_id == w->id &&
+            (s->win_kind == AN_OPEN || s->win_kind == AN_RESTORE)) return 1;
+    }
     return 0;
 }
 
 /* gambar jendela utuh (tanpa bayangan) ke surface sebesar bingkainya */
 static int win_snapshot(Window *w, Surface *img)
 {
+    if (w->bare && !w->app->paint && !w->surf.px) return -1;   /* tak ada sumber gambar */
     if (surf_alloc(img, w->w, w->h)) return -1;
     if (w->dirty && w->app->draw && w->surf.px) { gfx_noclip(&w->surf); w->app->draw(w); w->dirty = 0; }
     Surface save = scene;
@@ -1882,7 +2339,7 @@ static int win_snapshot(Window *w, Surface *img)
     scene = *img;
     w->x = 0; w->y = 0;
     gfx_noclip(&scene);
-    fill_rect(&scene, 0, 0, img->w, img->h, T.dark ? HEX(0x2C2C2E) : HEX(0xECECEC));
+    if (!w->bare) fill_rect(&scene, 0, 0, img->w, img->h, T.dark ? HEX(0x2C2C2E) : HEX(0xECECEC));   /* bare: transparan, klien yang menggambar */
     draw_window_ex(w, 1, 0);
     *img = scene;
     scene = save;
@@ -1894,103 +2351,183 @@ static Rect dock_slot_of(Window *w);
 
 static void anim_win(Window *w, int kind)
 {
-    if (anim_off < 0) anim_off = getenv("SDE_NOANIM") != NULL;
-    if (anim_off || headless || w->bare || w->popup || w->w <= 0 || w->h <= 0) return;
+    if (senja_anim_off() || w->w <= 0 || w->h <= 0) return;
     if (w->anim_open) return;           /* belum pernah digambar (mis. gagal dibuka): datanya belum lengkap */
-    for (int i = 0; i < nanim; i++)                 /* animasi lama jendela ini digantikan */
-        if (anims[i].win == w && anims[i].win_id == w->id) { wm_damage(anims[i].last); surf_free(&anims[i].img); anims[i--] = anims[--nanim]; }
-    if (nanim == ANIM_MAX) return;
-    Anim *a = &anims[nanim];
-    memset(a, 0, sizeof *a);
-    if (win_snapshot(w, &a->img)) return;
-    a->kind = kind;
-    a->win = w;
-    a->win_id = w->id;
-    a->t0 = now_ms();
-    a->active = 1;
-    Rect fr = frame_rect(w);
-    a->from = a->to = fr;
+    int nflight = 0;
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) {          /* animasi lama jendela ini digantikan */
+        AnimSlot *s = &anim_slots[i];
+        if (!s->in_use || !s->is_flight) continue;
+        if (s->win == w && s->win_id == w->id) { wm_damage(s->last); anim_slot_drop(s); }
+        else nflight++;
+    }
+    if (nflight >= SENJA_ANIM_FLIGHT_MAX) return;
+    Surface img;
+    memset(&img, 0, sizeof img);
+    if (win_snapshot(w, &img)) return;
+    Rect fr = frame_rect(w), disp, targ;
+    double da, ta, geo_sc, geo_damp, alp_sc, alp_damp;
     switch (kind) {
-    case AN_OPEN:  a->dur = 220; break;
-    case AN_CLOSE: a->dur = 170; break;
-    case AN_MIN:   a->dur = 340; a->to = dock_slot_of(w); break;      /* sudah tercatat terminimalkan */
-    case AN_RESTORE: a->dur = 320; a->from = dock_slot_of(w); break; /* masih tercatat terminimalkan */
+    case AN_OPEN:    disp = rect_scale_c(fr, .92f); targ = fr; da = 0; ta = 1;
+                     geo_sc = 750; geo_damp = 50; alp_sc = 2200; alp_damp = 88; break;
+    case AN_CLOSE:   disp = fr; targ = rect_scale_c(fr, .93f); da = 1; ta = 0;
+                     geo_sc = 2000; geo_damp = 90; alp_sc = 2000; alp_damp = 90; break;
+    case AN_MIN:     disp = fr; targ = dock_slot_of(w); da = 1; ta = .5;   /* sudah tercatat terminimalkan */
+                     geo_sc = 850; geo_damp = 56; alp_sc = 900; alp_damp = 56; break;
+    default:         disp = dock_slot_of(w); targ = fr; da = .5; ta = 1;   /* masih tercatat terminimalkan */
+                     geo_sc = 850; geo_damp = 56; alp_sc = 900; alp_damp = 56; break;
     }
-    if (rect_empty(a->from) || rect_empty(a->to)) { surf_free(&a->img); return; }
-    nanim++;
+    if (rect_empty(disp) || rect_empty(targ)) { surf_free(&img); return; }
+    int slot = senja_anim_reg(AM_WINDOW, w->id, kind, w);
+    if (slot < 0) { surf_free(&img); return; }          /* registry penuh: selesai seketika, tanpa penerbangan */
+    AnimSlot *s = &anim_slots[slot];
+    s->is_flight = 1;
+    s->win_kind = kind;
+    s->win = w;
+    s->win_id = w->id;
+    s->img = img;
+    s->bare = w->bare;
+    s->shadow_active = 1;
+    s->last = (Rect){ 0 };
+    for (int a = 0; a < 4; a++) { s->spr[a].sc = geo_sc; s->spr[a].damp = geo_damp; }
+    s->spr[4].sc = alp_sc;
+    s->spr[4].damp = alp_damp;
+    senja_anim_set_display(slot, 0, disp.x);
+    senja_anim_set_display(slot, 1, disp.y);
+    senja_anim_set_display(slot, 2, disp.w);
+    senja_anim_set_display(slot, 3, disp.h);
+    senja_anim_set_display(slot, 4, da);
+    senja_anim_set_target(slot, 0, targ.x);
+    senja_anim_set_target(slot, 1, targ.y);
+    senja_anim_set_target(slot, 2, targ.w);
+    senja_anim_set_target(slot, 3, targ.h);
+    senja_anim_set_target(slot, 4, ta);
 }
 
-static float ease_out(float t) { t = 1 - t; return 1 - t * t * t; }
-static float ease_in(float t) { return t * t; }
-static float ease_io(float t) { return t < .5f ? 4 * t * t * t : 1 - (2 - 2 * t) * (2 - 2 * t) * (2 - 2 * t) / 2; }
-
-static Rect rect_lerp(Rect a, Rect b, float e)
+static double spring_accel(const SenjaSpring *sp, double pos, double vel)
 {
-    return (Rect){ (int)lroundf(a.x + (b.x - a.x) * e), (int)lroundf(a.y + (b.y - a.y) * e),
-                   (int)lroundf(a.w + (b.w - a.w) * e), (int)lroundf(a.h + (b.h - a.h) * e) };
+    return sp->sc * (sp->anchor - pos) - sp->damp * vel;
 }
 
-static Rect rect_scale_c(Rect r, float k)
+/* satu langkah RK4 mass-spring-damper */
+static void spring_step(SenjaSpring *sp, double dt)
 {
-    int w = (int)lroundf(r.w * k), h = (int)lroundf(r.h * k);
-    return (Rect){ r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h };
+    double p = sp->pos, v = sp->vel;
+    double a1 = spring_accel(sp, p, v);
+    double v2 = v + 0.5 * dt * a1, a2 = spring_accel(sp, p + 0.5 * dt * v, v2);
+    double v3 = v + 0.5 * dt * a2, a3 = spring_accel(sp, p + 0.5 * dt * v2, v3);
+    double v4 = v + dt * a3, a4 = spring_accel(sp, p + dt * v3, v4);
+    sp->pos = p + dt * (v + 2 * v2 + 2 * v3 + v4) / 6;
+    sp->vel = v + dt * (a1 + 2 * a2 + 2 * a3 + a4) / 6;
 }
 
-/* posisi dan alfa saat ini */
-static Rect anim_frame(const Anim *a, long now, int *alpha)
+static void flight_finish(AnimSlot *s)
 {
-    float t = CLAMP((now - a->t0) / (float)a->dur, 0.f, 1.f);
-    switch (a->kind) {
-    case AN_OPEN:    { float e = ease_out(t); *alpha = (int)(255 * MIN(1.f, t * 1.6f)); return rect_scale_c(a->to, .92f + .08f * e); }
-    case AN_CLOSE:   { float e = ease_in(t); *alpha = (int)(255 * (1 - e)); return rect_scale_c(a->from, 1 - .07f * e); }
-    case AN_MIN:     { float e = ease_io(t); *alpha = (int)(255 * (1 - .5f * e)); return rect_lerp(a->from, a->to, e); }
-    default:         { float e = ease_io(t); *alpha = (int)(255 * (.5f + .5f * e)); return rect_lerp(a->from, a->to, e); }
-    }
+    int kind = s->win_kind;
+    wm_damage(s->last);
+    if (kind == AN_OPEN || kind == AN_RESTORE)
+        for (int i = 0; i < nwin; i++)
+            if (wins[i] == s->win && wins[i]->id == s->win_id) { wm_damage(shadow_rect(wins[i])); break; }
+    anim_slot_drop(s);
 }
 
-static Rect anim_area(Rect r) { return (Rect){ r.x - SC(32), r.y - SC(24), r.w + SC(64), r.h + SC(64) }; }
-
-/* sebelum tiap frame: rusakkan daerah lama dan baru, selesaikan yang sudah habis waktunya */
-static void anim_tick(void)
+/* sekali per frame, sebelum compose: majukan semua spring selangkah 10ms,
+ * rusakkan daerah lama+baru tiap slot yang bergerak, selesaikan yang habis.
+ * Slot yang sudah diam tidak dirusakkan (agar tak menggambar ulang terus). */
+void senja_anim_tick(void)
 {
     long now = now_ms();
-    for (int i = 0; i < nanim; i++) {
-        Anim *a = &anims[i];
-        wm_damage(a->last);
-        if (now - a->t0 >= a->dur) {
-            if (a->kind == AN_OPEN || a->kind == AN_RESTORE)
-                for (int k = 0; k < nwin; k++) if (wins[k] == a->win && wins[k]->id == a->win_id) wm_damage(shadow_rect(wins[k]));
-            surf_free(&a->img);
-            anims[i--] = anims[--nanim];
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) {
+        AnimSlot *s = &anim_slots[i];
+        if (!s->in_use) continue;
+        int n = senja_anim_axes(s->kind);
+        if (senja_anim_off()) {
+            for (int a = 0; a < n; a++) spring_snap(&s->spr[a]);
+            if (s->is_flight) flight_finish(s);
             continue;
         }
-        int al;
-        a->last = anim_area(anim_frame(a, now, &al));
-        wm_damage(a->last);
+        if (anim_slot_settled(s)) {
+            if (s->is_flight) flight_finish(s);
+            continue;
+        }
+        Rect oldr = anim_slot_damage_rect(s);
+        if (now - s->t_start >= SENJA_SPRING_FAILSAFE_MS) {
+            for (int a = 0; a < n; a++) spring_snap(&s->spr[a]);   /* tak ada slot yang bocor */
+        } else {
+            for (int a = 0; a < n; a++) {
+                SenjaSpring *sp = &s->spr[a];
+                if (!sp->running) continue;
+                if (sp->sc <= 0) { spring_snap(sp); continue; }
+                long dtms = now - sp->t0;
+                if (dtms >= SENJA_SPRING_DT_MS) {
+                    long steps;
+                    if (dtms > 200 * SENJA_SPRING_DT_MS) { steps = 200; sp->t0 = now; }
+                    else { steps = dtms / SENJA_SPRING_DT_MS; sp->t0 += steps * SENJA_SPRING_DT_MS; }
+                    for (long k = 0; k < steps; k++) {
+                        spring_step(sp, SENJA_SPRING_DT_MS / 1000.0);
+                        if (spring_done(s, a)) break;
+                    }
+                }
+                if (spring_done(s, a)) spring_snap(sp);
+            }
+        }
+        wm_damage(oldr);
+        wm_damage(anim_slot_damage_rect(s));
+        if (s->is_flight) {
+            s->last = anim_area(flight_rect(s));
+            if (anim_slot_settled(s)) flight_finish(s);
+        }
     }
 }
 
 static void draw_anims(void)
 {
-    long now = now_ms();
-    for (int i = 0; i < nanim; i++) {
-        Anim *a = &anims[i];
-        int al;
-        Rect r = anim_frame(a, now, &al);
+    for (int i = 0; i < SENJA_ANIM_MAX; i++) {
+        const AnimSlot *s = &anim_slots[i];
+        if (!s->in_use || !s->is_flight || !s->img.px) continue;
+        Rect r = flight_rect(s);
+        int al = flight_alpha(s);
         if (rect_empty(rect_isect(anim_area(r), gfx_get_clip())) || r.w < 2 || r.h < 2) continue;
-        int rad = (int)lroundf(WIN_R * (float)r.w / MAX(a->img.w, 1));
-        win_shadow(r.x, r.y, r.w, r.h, rad, a->active, al);
-        blit_scaled_rr(&scene, r.x, r.y, r.w, r.h, &a->img, rad, al);
+        int rad = s->bare ? 0 : (int)lroundf(WIN_R * (float)r.w / MAX(s->img.w, 1));
+        win_shadow(r.x, r.y, r.w, r.h, rad, s->shadow_active, al);
+        blit_scaled_rr(&scene, r.x, r.y, r.w, r.h, &s->img, rad, al);
     }
 }
 
 static void compose(Rect d);
 
+/* keadaan tampil lokal yang belum settle (amplop dock, tunggu tooltip,
+ * tumbuh InputBar); slot registry sudah dicakup senja_anim_frame_pending */
+static int anim_local_pending(void)
+{
+    if (senja_anim_off()) return 0;
+    long now = now_ms();
+    for (int i = 0; i < nslots; i++)
+        if (slots[i].disp != (float)slots[i].env_to) return 1;
+    if (dock_hover >= 0 && dock_hover < nslots && tip_label[0] && !tip_shown && now - tip_t0 < TIP_DELAY_MS) return 1;
+    for (int i = 0; i < ib_ntab; i++)
+        if (now - ib_tab[i].t0 < IB_OPEN_MS) return 1;   /* hanya waktu: tanpa deref InputBar */
+    return 0;
+}
+
+/* sinkronkan target switcher (SW.on diubah di handle_key, di luar wilayah
+ * ini) dan teruskan frame tooltip yang menunggu; senja_anim_tick() sendiri
+ * dipanggil render() oleh pemilik registry */
+static void anim_local_tick(void)
+{
+    if (SW.on != sw_prev_on) { ov_target(&ov_slot_sw, OV_OWNER_SW, SW.on); sw_prev_on = SW.on; }
+    if (senja_anim_off()) return;
+    if (dock_hover >= 0 && dock_hover < nslots && tip_label[0] && !tip_shown && now_ms() - tip_t0 < TIP_DELAY_MS)
+        wm_damage(dock_zone());
+}
+
 /* ada yang perlu digambar? (kerusakan layar atau isi jendela kotor) */
 static int frame_pending(void)
 {
-    if (ndmg || nanim) return 1;
+    int any = 0;
+    senja_anim_frame_pending(&any);
+    if (ndmg || any) return 1;
     for (int i = 0; i < nwin; i++) if (wins[i]->dirty && !wins[i]->closing) return 1;
+    if (anim_local_pending()) return 1;
     return 0;
 }
 
@@ -2007,7 +2544,7 @@ static void render(void)
         }
         if (w->anim_open && !w->closing && !w->dirty) { w->anim_open = 0; if (!w->minimized) anim_win(w, AN_OPEN); }
     }
-    anim_tick();
+    senja_anim_tick();
     sync_cursor();
     Rect list[DMG_MAX];
     int nl = ndmg;
@@ -2021,8 +2558,10 @@ static void render(void)
 /* gambar ulang satu kotak layar: wallpaper, jendela, dock, menu, kursor */
 static void compose(Rect d)
 {
+    anim_local_tick();
     gfx_clip(d);
     blit(&scene, d.x, d.y, &wall, d.x, d.y, d.w, d.h);
+    draw_wall_fade();   /* wallpaper crossfade (settled: no-op) */
     Window *f = wm_focused(), *fo = f;
     while (fo && fo->owner) fo = fo->owner;
     for (int i = 0; i < nwin; i++)
@@ -2033,7 +2572,7 @@ static void compose(Rect d)
     draw_anims();                       /* di atas dock: jendela terbang ke/dari ikonnya */
     draw_menubar();
     for (int i = 0; i < nwin; i++)
-        if (!wins[i]->minimized && !wins[i]->closing && wins[i]->popup) draw_window(wins[i], 1);
+        if (!wins[i]->minimized && !wins[i]->closing && wins[i]->popup && !anim_hides(wins[i])) draw_window(wins[i], 1);
     draw_menu();
     draw_switcher();
     draw_spotlight();
@@ -2420,6 +2959,7 @@ void inputbar_start(InputBar *b, int purpose, const char *label, const char *ini
     snprintf(b->label, sizeof b->label, "%s", label);
     snprintf(b->text, sizeof b->text, "%s", init ? init : "");
     b->cur = (int)strlen(b->text);
+    ib_register(b);
 }
 
 int inputbar_key(InputBar *b, Event *e)
@@ -2462,15 +3002,33 @@ int inputbar_key(InputBar *b, Event *e)
 
 void inputbar_draw(InputBar *b, Surface *s, Rect r)
 {
-    fill_rect(s, r.x, r.y, r.w, r.h, T.bg2);
-    fill_rect(s, r.x, r.y + r.h - 1, r.w, 1, T.sep);
-    int lw = text_draw_mid(s, FONT_UI_BOLD, SC(13), r.x + SC(12), r.y, r.h, b->label, T.text2);
-    Rect f = { r.x + SC(20) + lw, r.y + SC(5), r.w - lw - SC(32), r.h - SC(10) };
-    fill_rrect(s, f.x, f.y, f.w, f.h, SC(6), T.bg);
-    stroke_rrect(s, f.x, f.y, f.w, f.h, SC(6), T.accent);
-    text_draw_mid(s, FONT_UI, SC(13), f.x + SC(8), f.y, f.h, b->text, T.text);
-    int cx = f.x + SC(8) + text_width_n(FONT_UI, SC(13), b->text, b->cur);
-    fill_rect(s, cx, f.y + SC(4), MAX(S, 1) + 1, f.h - SC(8), T.accent);
+    double f = senja_anim_off() ? 1.0 : ib_frac(b);
+    if (f >= 1.0) {
+        fill_rect(s, r.x, r.y, r.w, r.h, T.bg2);
+        fill_rect(s, r.x, r.y + r.h - 1, r.w, 1, T.sep);
+        int lw = text_draw_mid(s, FONT_UI_BOLD, SC(13), r.x + SC(12), r.y, r.h, b->label, T.text2);
+        Rect fld = { r.x + SC(20) + lw, r.y + SC(5), r.w - lw - SC(32), r.h - SC(10) };
+        fill_rrect(s, fld.x, fld.y, fld.w, fld.h, SC(6), T.bg);
+        stroke_rrect(s, fld.x, fld.y, fld.w, fld.h, SC(6), T.accent);
+        text_draw_mid(s, FONT_UI, SC(13), fld.x + SC(8), fld.y, fld.h, b->text, T.text);
+        int cx = fld.x + SC(8) + text_width_n(FONT_UI, SC(13), b->text, b->cur);
+        fill_rect(s, cx, fld.y + SC(4), MAX(S, 1) + 1, fld.h - SC(8), T.accent);
+        return;
+    }
+    if (f <= 0.001) return;
+    Rect dr = { r.x, r.y, r.w, MAX(1, (int)lroundf(r.h * f)) };
+    Rect saveclip = gfx_get_clip();
+    gfx_clip(rect_isect(saveclip, dr));
+    fill_rect(s, dr.x, dr.y, dr.w, dr.h, T.bg2);
+    fill_rect(s, dr.x, dr.y + dr.h - 1, dr.w, 1, T.sep);
+    int lw = text_draw_mid(s, FONT_UI_BOLD, SC(13), dr.x + SC(12), dr.y, dr.h, b->label, T.text2);
+    Rect fld = { dr.x + SC(20) + lw, dr.y + MAX(SC(5), (dr.h - SC(26)) / 2), dr.w - lw - SC(32), MAX(dr.h - SC(10), 1) };
+    fill_rrect(s, fld.x, fld.y, fld.w, fld.h, SC(6), T.bg);
+    stroke_rrect(s, fld.x, fld.y, fld.w, fld.h, SC(6), T.accent);
+    text_draw_mid(s, FONT_UI, SC(13), fld.x + SC(8), fld.y, fld.h, b->text, T.text);
+    int cx = fld.x + SC(8) + text_width_n(FONT_UI, SC(13), b->text, b->cur);
+    fill_rect(s, cx, fld.y + SC(4), MAX(S, 1) + 1, MAX(fld.h - SC(8), 1), T.accent);
+    gfx_clip(saveclip);
 }
 
 void draw_button(Surface *s, Rect r, const char *label, int primary)
@@ -2596,6 +3154,7 @@ int main(int argc, char **argv)
     if (!headless && !getenv("SDE_NO_WAYLAND")) wl_init();      /* aplikasi luar (GTK/Qt/Chrome) */
     input_cursor(&cur_x, &cur_y);
     if (headless) { cur_x = SCR_W * 2 / 3; cur_y = SCR_H / 2; }
+    senja_anim_init();
     wm_damage_all();
     if (headless) {
         const char *demo = getenv("SDE_DEMO") ? getenv("SDE_DEMO") : "";

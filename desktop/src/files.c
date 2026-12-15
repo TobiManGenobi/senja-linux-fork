@@ -5,6 +5,7 @@
 #include <ftw.h>
 #include <ctype.h>
 #include <time.h>
+#include <math.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -21,6 +22,8 @@ typedef struct {
     InputBar bar;
     int hidden;
     char status[200];
+    double sel_disp; int sel_init, sel_slot;              /* displayed selection row (fractional index) */
+    double side_disp[8]; int side_init[8], side_slot[8];   /* sidebar place highlight fraction, by PLACES index */
 } Fm;
 
 #define SIDE_W SC(176)
@@ -35,6 +38,74 @@ static const struct { const char *label; const char *path; } PLACES[] = {
     { NULL, NULL },
     { "Sistem", "/" }, { "Sementara", "/tmp" }, { "Perangkat", "/mnt" },
 };
+
+/* Registry-backed displayed value: seeded to logical on first sight, snapped
+ * instantly when animations are off, otherwise mirrors senja_anim_get(). */
+static double widget_disp(Window *w, int sub, double logical, double *disp, int *inited, int *slot)
+{
+    if (senja_anim_off()) { *disp = logical; *inited = 1; return logical; }
+    if (!*inited) {
+        *inited = 1;
+        *slot = senja_anim_reg(AM_WIDGET, w->id, sub, w);
+        *disp = logical;
+        if (*slot >= 0) senja_anim_set_display(*slot, 0, logical);
+        return logical;
+    }
+    if (*slot < 0) { *disp = logical; return logical; }   /* registry full: settle instantly */
+    if (senja_anim_settled(*slot)) { *disp = logical; return logical; }
+    *disp = senja_anim_get(*slot, 0);
+    if (fabs(*disp - logical) <= 0.001) *disp = logical;
+    return *disp;
+}
+
+static void widget_retarget(Window *w, int sub, double logical, double *disp, int *inited, int *slot)
+{
+    (void)w; (void)sub;
+    if (senja_anim_off()) { *disp = logical; *inited = 1; return; }
+    if (!*inited) return;                                  /* first draw seeds at then-logical */
+    if (*slot >= 0) senja_anim_set_target(*slot, 0, logical);
+    else *disp = logical;
+}
+
+static void widget_snap(Window *w, int sub, double logical, double *disp, int *inited, int *slot)
+{
+    (void)w; (void)sub;
+    *disp = logical;
+    if (senja_anim_off()) { *inited = 1; return; }
+    if (!*inited) return;                                  /* first draw seeds at then-logical */
+    if (*slot >= 0) senja_anim_set_display(*slot, 0, logical);
+}
+
+/* Keep frames flowing while displayed != logical (independent of frame_pending). */
+static void widget_dirty(Window *w, Rect r, double disp, double logical)
+{
+    if (fabs(disp - logical) <= 0.001) return;
+    wm_window_dirty(w);
+    wm_damage((Rect){ w->x + r.x, w->y + WTB(w) + r.y, r.w, r.h });
+}
+
+static void fm_sel_retarget(Window *w)
+{
+    Fm *f = w->data;
+    if (f->sel < 0) { f->sel_disp = -1; return; }
+    widget_retarget(w, 1, f->sel, &f->sel_disp, &f->sel_init, &f->sel_slot);
+}
+
+static void fm_sel_snap(Window *w)
+{
+    Fm *f = w->data;
+    widget_snap(w, 1, f->sel < 0 ? -1 : f->sel, &f->sel_disp, &f->sel_init, &f->sel_slot);
+}
+
+static void fm_side_retarget(Window *w)
+{
+    Fm *f = w->data;
+    for (int i = 0; i < COUNT(PLACES); i++) {
+        if (!PLACES[i].label) continue;
+        widget_retarget(w, 100 + i, !strcmp(f->cwd, PLACES[i].path) ? 1.0 : 0.0,
+                        &f->side_disp[i], &f->side_init[i], &f->side_slot[i]);
+    }
+}
 
 static int ent_cmp(const void *a, const void *b)
 {
@@ -73,6 +144,7 @@ static void fm_load(Window *w)
     closedir(d);
     qsort(f->e, f->n, sizeof(Ent), ent_cmp);
     f->sel = f->n ? 0 : -1;
+    fm_sel_snap(w);   /* folder change is a page change: selection pill snaps, not slides */
     f->scroll = 0;
     f->status[0] = 0;
     const char *base = strrchr(f->cwd, '/');
@@ -98,6 +170,7 @@ static void go(Window *w, const char *path, int record)
         f->hpos = f->nhist++;
     }
     fm_load(w);
+    fm_side_retarget(w);
     wm_window_dirty(w);
 }
 
@@ -146,7 +219,13 @@ static void fm_draw(Window *w)
             continue;
         }
         int on = !strcmp(f->cwd, PLACES[i].path);
-        if (on) fill_rrect(s, SC(8), y, SIDE_W - SC(16), SC(28), SC(6), T.dark ? ARGB(60, 255, 255, 255) : ARGB(28, 0, 0, 0));
+        double slogical = on ? 1.0 : 0.0;
+        double sfrac = widget_disp(w, 100 + i, slogical, &f->side_disp[i], &f->side_init[i], &f->side_slot[i]);
+        sfrac = CLAMP(sfrac, 0.0, 1.0);
+        if (sfrac > 0.001)
+            fill_rrect(s, SC(8), y, SIDE_W - SC(16), SC(28), SC(6),
+                       T.dark ? ARGB((int)lrint(60 * sfrac), 255, 255, 255) : ARGB((int)lrint(28 * sfrac), 0, 0, 0));
+        widget_dirty(w, (Rect){ SC(8), y, SIDE_W - SC(16), SC(28) }, sfrac, slogical);
         draw_file_icon(s, SC(16), y + SC(6), SC(16), 1, PLACES[i].label);
         text_draw_mid(s, FONT_UI, SC(13), SC(40), y, SC(28), PLACES[i].label, T.text);
         y += SC(30);
@@ -175,7 +254,8 @@ static void fm_draw(Window *w)
             fill_rect(s, x0, top, s->w - x0, SC(36), T.dark ? HEX(0x3A2A2A) : HEX(0xFFF1F0));
             text_draw_mid(s, FONT_UI_BOLD, SC(13), x0 + SC(12), top, SC(36), f->bar.label, HEX(0xE5484D));
         } else inputbar_draw(&f->bar, s, (Rect){ x0, top, s->w - x0, SC(36) });
-        top += SC(36);
+        top += f->bar.purpose == FP_DELETE ? SC(36) : inputbar_disp_h(&f->bar);
+        if (top < TOOL_H + SC(36)) wm_window_dirty(w);   /* keep frames flowing while bar animates in */
     }
     /* header kolom */
     int cname = x0 + SC(16), csize = s->w - SC(250), cdate = s->w - SC(160);
@@ -187,14 +267,27 @@ static void fm_draw(Window *w)
 
     int rows = list_rows(w);
     gfx_clip((Rect){ x0, top, s->w - x0, s->h - top - FOOT_H });
+    int near_sel = -1;
+    if (f->n > 0 && f->sel >= 0) {
+        double sd = widget_disp(w, 1, f->sel, &f->sel_disp, &f->sel_init, &f->sel_slot);
+        sd = CLAMP(sd, 0.0, (double)(f->n - 1));
+        f->sel_disp = sd;
+        near_sel = (int)lrint(sd);
+        int pry = top + (int)((sd - f->scroll) * ROW_H);
+        fill_rrect(s, x0 + SC(6), pry, s->w - x0 - SC(12), ROW_H, SC(5),
+                   wm_focused() == w ? T.accent : (T.dark ? HEX(0x464649) : HEX(0xDCDCE0)));
+        widget_dirty(w, (Rect){ x0, top, s->w - x0, s->h - top - FOOT_H }, sd, f->sel);
+    } else {
+        f->sel_disp = -1;
+    }
     for (int r = 0; r < rows + 1; r++) {
         int i = f->scroll + r;
         if (i >= f->n) break;
         Ent *e = &f->e[i];
         int ry = top + r * ROW_H;
-        int sel = i == f->sel;
-        if (sel) fill_rrect(s, x0 + SC(6), ry, s->w - x0 - SC(12), ROW_H, SC(5), wm_focused() == w ? T.accent : (T.dark ? HEX(0x464649) : HEX(0xDCDCE0)));
-        else if (i % 2) fill_rect(s, x0, ry, s->w - x0, ROW_H, T.dark ? ARGB(10, 255, 255, 255) : ARGB(9, 0, 0, 0));
+        int sel = i == near_sel;
+        if (i % 2 && i != f->sel && i != near_sel)
+            fill_rect(s, x0, ry, s->w - x0, ROW_H, T.dark ? ARGB(10, 255, 255, 255) : ARGB(9, 0, 0, 0));
         u32 tc = sel && wm_focused() == w ? T.sel_text : T.text;
         u32 tc2 = sel && wm_focused() == w ? ARGB(220, 255, 255, 255) : T.text2;
         draw_file_icon(s, cname, ry + SC(5), SC(16), e->dir, e->name);
@@ -239,7 +332,7 @@ static int rm_cb(const char *p, const struct stat *sb, int flag, struct FTW *ftw
 static void select_name(Window *w, const char *name)
 {
     Fm *f = w->data;
-    for (int i = 0; i < f->n; i++) if (!strcmp(f->e[i].name, name)) { f->sel = i; ensure_sel_visible(w); }
+    for (int i = 0; i < f->n; i++) if (!strcmp(f->e[i].name, name)) { f->sel = i; fm_sel_retarget(w); ensure_sel_visible(w); }
 }
 
 static void bar_done(Window *w, int ok)
@@ -328,6 +421,7 @@ static void fm_key(Window *w, Event *e)
                 f->bar.active = 0;
                 fm_load(w);
                 f->sel = MIN(sel, f->n - 1);
+                fm_sel_retarget(w);
             } else if (k == KEY_N || k == KEY_ESC) f->bar.active = 0;
             wm_window_dirty(w);
             return;
@@ -366,6 +460,7 @@ static void fm_key(Window *w, Event *e)
             }
         } else return;
     }
+    fm_sel_retarget(w);
     ensure_sel_visible(w);
     wm_window_dirty(w);
 }
@@ -398,8 +493,9 @@ static void fm_mouse(Window *w, Event *e, int x, int y)
     int top = TOOL_H + HEAD_H + (f->bar.active ? SC(36) : 0);
     if (y < top || y >= w->surf.h - FOOT_H) return;
     int i = f->scroll + (y - top) / ROW_H;
-    if (i >= f->n) { f->sel = -1; wm_window_dirty(w); return; }
+    if (i >= f->n) { f->sel = -1; fm_sel_retarget(w); wm_window_dirty(w); return; }
     f->sel = i;
+    fm_sel_retarget(w);
     if (e->clicks == 2 && e->button == 1) fm_open_sel(w, 0);
     if (e->button == 3) fm_open_sel(w, 1);
     wm_window_dirty(w);

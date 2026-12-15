@@ -551,7 +551,9 @@ static void ed_draw(Window *w)
             text_draw_mid(s, FONT_UI_BOLD, SC(13), SC(12), 0, SC(36), d->bar.label, HEX(0xFFD98A));
         } else inputbar_draw(&d->bar, s, (Rect){ 0, 0, s->w, SC(36) });
         T = save;
-        y0 = SC(36);
+        y0 = d->bar.purpose == P_CLOSE ? SC(36) : inputbar_disp_h(&d->bar);
+        if (y0 < SC(36)) wm_window_dirty(w);   /* keep frames flowing while bar animates in */
+
     }
     char num[16];
     snprintf(num, sizeof num, "%d", d->n);

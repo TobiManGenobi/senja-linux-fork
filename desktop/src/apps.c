@@ -461,36 +461,84 @@ Window *monitor_open(void)
 
 /* ================================================================ Pengaturan */
 typedef struct { Rect r; int id, val; } Ctl;
-typedef struct { Ctl c[64]; int n; Surface thumbs[WALLPAPER_COUNT]; int scroll; } Set;
+typedef struct {
+    Ctl c[64]; int n; Surface thumbs[WALLPAPER_COUNT]; int scroll;
+    double disp[16]; int disp_init[16], disp_slot[16];   /* displayed value by control id: switch 0..1, segmented index */
+    double wall_disp[WALLPAPER_COUNT];                   /* wallpaper ring fraction per item */
+    int wall_init[WALLPAPER_COUNT], wall_slot[WALLPAPER_COUNT];
+} Set;
 
 enum { S_DARK = 1, S_WALL, S_MAG, S_DOCK, S_CLOCK, S_TZ };
 
 static void ctl_add(Set *st, Rect r, int id, int val) { if (st->n < 64) st->c[st->n++] = (Ctl){ r, id, val }; }
-
-static void draw_switch(Surface *s, int x, int y, int on)
+/* Registry-backed displayed value: seeded to logical on first sight, snapped
+ * instantly when animations are off, otherwise mirrors senja_anim_get(). */
+static double widget_disp(Window *w, int sub, double logical, double *disp, int *inited, int *slot)
 {
-    int w = SC(40), h = SC(24);
-    fill_rrect(s, x, y, w, h, h / 2, on ? HEX(0x34C759) : (T.dark ? HEX(0x48484C) : HEX(0xD8D8DC)));
-    float kx = on ? x + w - h / 2.f : x + h / 2.f;
-    draw_shadow(s, (int)(kx - h / 2.f + SC(2)), y + SC(2), h - SC(4), h - SC(4), h / 2 - SC(2), SC(3), 40);
-    fill_circle(s, kx, y + h / 2.f, h / 2.f - SC(2), HEX(0xFFFFFF));
+    if (senja_anim_off()) { *disp = logical; *inited = 1; return logical; }
+    if (!*inited) {
+        *inited = 1;
+        *slot = senja_anim_reg(AM_WIDGET, w->id, sub, w);
+        *disp = logical;
+        if (*slot >= 0) senja_anim_set_display(*slot, 0, logical);
+        return logical;
+    }
+    if (*slot < 0) { *disp = logical; return logical; }   /* registry full: settle instantly */
+    if (senja_anim_settled(*slot)) { *disp = logical; return logical; }
+    *disp = senja_anim_get(*slot, 0);
+    if (fabs(*disp - logical) <= 0.001) *disp = logical;
+    return *disp;
 }
 
-static void draw_segmented(Set *st, Surface *s, int xr, int y, int id, const char **labels, int n, int cur)
+static void widget_retarget(Window *w, int sub, double logical, double *disp, int *inited, int *slot)
+{
+    (void)w; (void)sub;
+    if (senja_anim_off()) { *disp = logical; *inited = 1; return; }
+    if (!*inited) return;                                  /* first draw seeds at then-logical */
+    if (*slot >= 0) senja_anim_set_target(*slot, 0, logical);
+    else *disp = logical;
+}
+
+/* Keep frames flowing while displayed != logical (independent of frame_pending). */
+static void widget_dirty(Window *w, Rect r, double disp, double logical)
+{
+    if (fabs(disp - logical) <= 0.001) return;
+    wm_window_dirty(w);
+    wm_damage((Rect){ w->x + r.x, w->y + WTB(w) + r.y, r.w, r.h });
+}
+
+static void draw_switch(Window *w, Set *st, Surface *s, int x, int y, int on, int id)
+{
+    int tw = SC(40), th = SC(24);
+    double logical = on ? 1.0 : 0.0;
+    double frac = widget_disp(w, id, logical, &st->disp[id], &st->disp_init[id], &st->disp_slot[id]);
+    frac = CLAMP(frac, 0.0, 1.0);
+    u32 offc = T.dark ? HEX(0x48484C) : HEX(0xD8D8DC);
+    fill_rrect(s, x, y, tw, th, th / 2, mix(offc, HEX(0x34C759), (float)frac));
+    float kx = x + th / 2.f + (float)frac * (tw - th);
+    draw_shadow(s, (int)(kx - th / 2.f + SC(2)), y + SC(2), th - SC(4), th - SC(4), th / 2 - SC(2), SC(3), 40);
+    fill_circle(s, kx, y + th / 2.f, th / 2.f - SC(2), HEX(0xFFFFFF));
+    widget_dirty(w, (Rect){ x, y, tw, th }, frac, logical);
+}
+
+static void draw_segmented(Window *w, Set *st, Surface *s, int xr, int y, int id, const char **labels, int n, int cur)
 {
     int segw = 0;
     for (int i = 0; i < n; i++) segw = MAX(segw, text_width(FONT_UI, SC(12), labels[i]) + SC(20));
-    int w = segw * n + SC(4), h = SC(26), x = xr - w;
-    fill_rrect(s, x, y, w, h, SC(7), T.dark ? HEX(0x3A3A3E) : HEX(0xE3E3E8));
+    int tw = segw * n + SC(4), h = SC(26), x = xr - tw;
+    double logical = cur;
+    double d = widget_disp(w, id, logical, &st->disp[id], &st->disp_init[id], &st->disp_slot[id]);
+    d = CLAMP(d, 0.0, (double)(n - 1));
+    fill_rrect(s, x, y, tw, h, SC(7), T.dark ? HEX(0x3A3A3E) : HEX(0xE3E3E8));
+    Rect pill = { x + SC(2) + (int)lrint(d * segw), y + SC(2), segw, h - SC(4) };
+    draw_shadow(s, pill.x, pill.y, pill.w, pill.h, SC(6), SC(3), 40);
+    fill_rrect(s, pill.x, pill.y, pill.w, pill.h, SC(6), T.dark ? HEX(0x6A6A70) : HEX(0xFFFFFF));
     for (int i = 0; i < n; i++) {
         Rect r = { x + SC(2) + i * segw, y + SC(2), segw, h - SC(4) };
-        if (i == cur) {
-            draw_shadow(s, r.x, r.y, r.w, r.h, SC(6), SC(3), 40);
-            fill_rrect(s, r.x, r.y, r.w, r.h, SC(6), T.dark ? HEX(0x6A6A70) : HEX(0xFFFFFF));
-        }
         text_draw_center(s, i == cur ? FONT_UI_BOLD : FONT_UI, SC(12), r, labels[i], T.text);
         ctl_add(st, r, id, i);
     }
+    widget_dirty(w, (Rect){ x, y, tw, h }, d, logical);
 }
 
 static int section(Surface *s, int y, const char *title, int h)
@@ -522,7 +570,7 @@ static void set_draw(Window *w)
     int y0 = section(s, y, "Tampilan", SC(48));
     row_label(s, y0, SC(48), "Mode", NULL);
     static const char *modes[] = { "Terang", "Gelap" };
-    draw_segmented(st, s, right, y0 + SC(11), S_DARK, modes, 2, CFG.dark);
+    draw_segmented(w, st, s, right, y0 + SC(11), S_DARK, modes, 2, CFG.dark);
     y = y0 + SC(48) + SC(16);
 
     int tw = (s->w - SC(32) - SC(16) * 5) / 4, th = tw * 10 / 16;
@@ -535,7 +583,17 @@ static void set_draw(Window *w)
             render_wallpaper(&st->thumbs[i], i);
             gfx_clip(old);
         }
-        if (CFG.wallpaper == i) fill_rrect(s, x - SC(3), y0 + SC(13), tw + SC(6), th + SC(6), SC(9), T.accent);
+        {
+            double wlogical = CFG.wallpaper == i ? 1.0 : 0.0;
+            double wf = widget_disp(w, S_WALL * 16 + i, wlogical, &st->wall_disp[i], &st->wall_init[i], &st->wall_slot[i]);
+            wf = CLAMP(wf, 0.0, 1.0);
+            if (wf > 0.001) {
+                int pad = (int)lrint(SC(3) * wf);
+                fill_rrect(s, x - pad, y0 + SC(16) - pad, tw + 2 * pad, th + 2 * pad, SC(9),
+                           ALPHA(T.accent, (int)lrint(wf * 255)));
+            }
+            widget_dirty(w, (Rect){ x - SC(3), y0 + SC(13), tw + SC(6), th + SC(6) }, wf, wlogical);
+        }
         Surface *tsf = &st->thumbs[i];
         Rect old = gfx_get_clip();
         blit_rounded(s, x, y0 + SC(16), tsf, SC(6), SC(6));
@@ -547,22 +605,22 @@ static void set_draw(Window *w)
 
     y0 = section(s, y, "Dock", SC(96));
     row_label(s, y0, SC(48), "Perbesaran saat kursor lewat", NULL);
-    draw_switch(s, right - SC(40), y0 + SC(12), CFG.magnify);
+    draw_switch(w, st, s, right - SC(40), y0 + SC(12), CFG.magnify, S_MAG);
     ctl_add(st, (Rect){ right - SC(40), y0 + SC(12), SC(40), SC(24) }, S_MAG, !CFG.magnify);
     fill_rect(s, SC(32), y0 + SC(48), s->w - SC(64), 1, T.sep);
     row_label(s, y0 + SC(48), SC(48), "Ukuran ikon", NULL);
     static const char *sizes[] = { "Kecil", "Sedang", "Besar" };
-    draw_segmented(st, s, right, y0 + SC(59), S_DOCK, sizes, 3, CFG.dock_size);
+    draw_segmented(w, st, s, right, y0 + SC(59), S_DOCK, sizes, 3, CFG.dock_size);
     y = y0 + SC(96) + SC(16);
 
     y0 = section(s, y, "Jam & Zona Waktu", SC(96));
     row_label(s, y0, SC(48), "Format 24 jam", NULL);
-    draw_switch(s, right - SC(40), y0 + SC(12), CFG.clock24);
+    draw_switch(w, st, s, right - SC(40), y0 + SC(12), CFG.clock24, S_CLOCK);
     ctl_add(st, (Rect){ right - SC(40), y0 + SC(12), SC(40), SC(24) }, S_CLOCK, !CFG.clock24);
     fill_rect(s, SC(32), y0 + SC(48), s->w - SC(64), 1, T.sep);
     row_label(s, y0 + SC(48), SC(48), "Zona waktu", TZ_NAMES[CFG.tz]);
     static const char *tzs[] = { "UTC", "WIB", "WITA", "WIT", "SGT" };
-    draw_segmented(st, s, right, y0 + SC(59), S_TZ, tzs, 5, CFG.tz);
+    draw_segmented(w, st, s, right, y0 + SC(59), S_TZ, tzs, 5, CFG.tz);
     y = y0 + SC(96) + SC(16);
 
     /* info jaringan & penyimpanan */
@@ -597,12 +655,21 @@ static void set_mouse(Window *w, Event *e, int x, int y)
         Ctl *c = &st->c[i];
         if (!rect_has(c->r, x, y)) continue;
         switch (c->id) {
-        case S_DARK: CFG.dark = c->val; wm_apply_theme(); break;
-        case S_WALL: wm_set_wallpaper(c->val); break;
-        case S_MAG: CFG.magnify = c->val; break;
-        case S_DOCK: CFG.dock_size = c->val; wm_damage_all(); break;
-        case S_CLOCK: CFG.clock24 = c->val; break;
-        case S_TZ: CFG.tz = c->val; break;
+        case S_DARK: CFG.dark = c->val; wm_apply_theme();
+            widget_retarget(w, c->id, CFG.dark, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
+        case S_WALL: wm_set_wallpaper(c->val);
+            for (int wi = 0; wi < WALLPAPER_COUNT; wi++)
+                widget_retarget(w, S_WALL * 16 + wi, CFG.wallpaper == wi ? 1.0 : 0.0,
+                                &st->wall_disp[wi], &st->wall_init[wi], &st->wall_slot[wi]);
+            break;
+        case S_MAG: CFG.magnify = c->val;
+            widget_retarget(w, c->id, CFG.magnify, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
+        case S_DOCK: CFG.dock_size = c->val; wm_damage_all();
+            widget_retarget(w, c->id, CFG.dock_size, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
+        case S_CLOCK: CFG.clock24 = c->val;
+            widget_retarget(w, c->id, CFG.clock24, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
+        case S_TZ: CFG.tz = c->val;
+            widget_retarget(w, c->id, CFG.tz, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
         }
         wm_config_save();
         wm_window_dirty(w);

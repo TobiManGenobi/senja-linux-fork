@@ -181,6 +181,41 @@ struct Window {
 };
 #define WTB(w) ((w)->bare ? 0 : TB_H)
 
+/* ------------------------------------------------------------ animasi */
+/* Registry animasi sistem: setiap slot adalah satu tampilan yang digerakkan
+ * spring mass-spring-damper (RK4, langkah tetap 10ms) menuju target logisnya.
+ * Percepatan spring: sc*(anchor-pos) - damp*vel; t0 = cap waktu integrasi
+ * terakhir (ms); running = sedang bergerak. Sumbu AM_WINDOW: 0=x 1=y 2=w 3=h
+ * 4=alpha; jenis lain: sumbu 0 = fraksi 0..1. Slot selesai bila semua sumbu
+ * dalam epsilon target (0,5px / 0,001) dengan kecepatan kecil; gerakan yang
+ * belum selesai setelah ~2000ms dipaksa tepat ke target. senja_anim_off()=1
+ * (SDE_NOANIM atau headless): tampilan selalu langsung sama dengan target. */
+typedef enum {
+    AM_NONE = 0,
+    AM_WINDOW,      /* whole-window snapshot flight (open/close/min/restore/maximize) */
+    AM_DOCK,        /* dock magnification/panel displayed-state */
+    AM_OVERLAY,     /* menu/spotlight/launchpad/switcher/open-fraction + osd/alpha + tooltip */
+    AM_WIDGET       /* internal widget displayed value (switch knob, pill, bar height, hover) */
+} AnimKind;
+
+typedef struct { double pos, vel, anchor; double sc, damp; long t0; int running; } SenjaSpring;
+
+void    senja_anim_init(void);                       /* reset registry; call at startup once */
+/* cari slot (kind,owner_id,sub_id) yang ada, atau buat baru; -1 bila registry penuh */
+int     senja_anim_reg(AnimKind kind, int owner_id, int sub_id, void *owner_ptr);
+void    senja_anim_set_target(int slot, int axis, double logical_target);  /* retarget spring (interruptible) */
+void    senja_anim_set_display(int slot, int axis, double display);        /* seed displayed value */
+double  senja_anim_get(int slot, int axis);           /* current displayed value, advanced by tick */
+int     senja_anim_settled(int slot);                 /* 1 = all axes within eps of target */
+void    senja_anim_damage(int slot);                  /* damage slot's old+new region (calls wm_damage) */
+void    senja_anim_frame_pending(int *any);           /* sets *any=1 if any slot unsettled */
+void    senja_anim_tick(void);                        /* advance all springs; damage; drop settled */
+int     senja_anim_axes(AnimKind kind);               /* per-kind axis count: WINDOW=5, DOCK=1, OVERLAY=1, WIDGET=1 */
+
+/* Reduced motion: returns 1 if animations are disabled (SDE_NOANIM set or headless) */
+int     senja_anim_off(void);
+
+
 /* metrik UI (diskalakan untuk layar HiDPI) */
 extern int S;
 #define SC(v) ((v) * S)
@@ -283,6 +318,8 @@ typedef struct {
 void inputbar_start(InputBar *b, int purpose, const char *label, const char *init);
 int  inputbar_key(InputBar *b, Event *e);   /* 1 = Enter, -1 = batal, 0 = lanjut */
 void inputbar_draw(InputBar *b, Surface *s, Rect r);
+int  inputbar_disp_h(InputBar *b);   /* displayed bar height while animating (SC(36) when settled/off); hosts offset layout by this */
+
 int  is_cmd(const Event *e);                 /* Ctrl atau Super (seperti Cmd) */
 void draw_button(Surface *s, Rect r, const char *label, int primary);
 
