@@ -28,6 +28,16 @@ binary statis ±500 KB berisi:
 
 - **Window manager + compositor**: sudut membulat, bayangan lembut, tombol
   tutup/minimalkan/perbesar, geser & ubah ukuran, minimize ke dock
+- **Mode lajur bergulir** (ala niri): jendela biasa tersusun dalam
+  kolom-kolom horizontal yang bisa melampaui tepi layar. Aktifkan lewat
+  Super+F8 atau **Pengaturan > Jendela > Mode tata letak** (Bebas/Lajur).
+  Super+Panah kiri/kanan atau Super+H/L berpindah kolom, varian Ctrl-nya
+  memindahkan jendela aktif; Super+J/K berpindah jendela dalam satu
+  kolom; Super+R mengganti lebar kolom (Penuh, 2/3, 1/2); Super+C
+  menengahkan kolom fokus; Super+scroll melangkah antar-kolom.
+  Menyeret jendela yang ter-lajur keluar dari lajurnya membuatnya
+  mengambang bebas; jendela yang diperbesar tetap di lajurnya selebar
+  penuh.
 - **Menu bar** di atas: menu aplikasi, jam, status jaringan/baterai
 - **Dock** dengan efek perbesaran, tooltip, dan indikator aplikasi berjalan
 - **Pencarian** (Alt+Spasi): aplikasi, berkas, kalkulator, jalankan perintah

@@ -168,6 +168,9 @@ struct Window {
     int dirty;
     int minimized, maximized;
     Rect saved;
+    int col_idx;           /* indeks kolom (pola lajur), -1 bila tidak di lajur */
+    Rect lay_saved;        /* geometri bebas saat masuk lajur */
+    int lay_saved_ok;
     u32 tb_color;          /* warna title bar (0 = tema) */
     int tb_dark;           /* teks title bar putih */
     int closing;
@@ -238,6 +241,8 @@ typedef struct {
     int dock_size;      /* 0 kecil, 1 sedang, 2 besar */
     int clock24;
     int tz;             /* indeks zona waktu */
+    int window_mode;    /* 0 = bebas (float), 1 = lajur bergulir (scrolling tiling) */
+    int column_width;   /* indeks lebar kolom prasetel (0..2: penuh, 2/3, 1/2) */
 } Config;
 extern Config CFG;
 
@@ -264,6 +269,9 @@ void    wm_quit(void);
 int     wm_count_app(const AppClass *app);
 Window *wm_open_bare(const AppClass *app, int x, int y, int w, int h, int popup);
 void    wm_set_frame(Window *w, int x, int y, int fw, int fh);   /* tanpa memanggil app->resize */
+void    wm_layout_toggle(void);        /* alih mode lajur bergulir (bebas <-> lajur) */
+void    wm_layout_set(int on);         /* atur mode lajur secara eksplisit */
+void    wm_layout_update(void);        /* susun ulang lajur sesuai mode & lebar sekarang */
 void    wm_begin_move(Window *w);
 void    wm_begin_resize(Window *w, int edges);                   /* 1 kiri, 2 kanan, 4 bawah, 8 atas */
 void    wm_minimize(Window *w);

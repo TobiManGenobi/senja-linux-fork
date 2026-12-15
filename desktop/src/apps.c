@@ -468,7 +468,7 @@ typedef struct {
     int wall_init[WALLPAPER_COUNT], wall_slot[WALLPAPER_COUNT];
 } Set;
 
-enum { S_DARK = 1, S_WALL, S_MAG, S_DOCK, S_CLOCK, S_TZ };
+enum { S_DARK = 1, S_WALL, S_MAG, S_DOCK, S_CLOCK, S_TZ, S_WMODE, S_WCOL };
 
 static void ctl_add(Set *st, Rect r, int id, int val) { if (st->n < 64) st->c[st->n++] = (Ctl){ r, id, val }; }
 /* Registry-backed displayed value: seeded to logical on first sight, snapped
@@ -623,6 +623,16 @@ static void set_draw(Window *w)
     draw_segmented(w, st, s, right, y0 + SC(59), S_TZ, tzs, 5, CFG.tz);
     y = y0 + SC(96) + SC(16);
 
+    y0 = section(s, y, "Jendela", SC(96));
+    row_label(s, y0, SC(48), "Mode tata letak", NULL);
+    static const char *wmodes[] = { "Bebas", "Lajur" };
+    draw_segmented(w, st, s, right, y0 + SC(11), S_WMODE, wmodes, 2, CFG.window_mode);
+    fill_rect(s, SC(32), y0 + SC(48), s->w - SC(64), 1, T.sep);
+    row_label(s, y0 + SC(48), SC(48), "Lebar kolom", NULL);
+    static const char *wcols[] = { "Penuh", "2/3", "1/2" };
+    draw_segmented(w, st, s, right, y0 + SC(59), S_WCOL, wcols, 3, CFG.column_width);
+    y = y0 + SC(96) + SC(16);
+
     /* info jaringan & penyimpanan */
     char net[256] = "";
     struct ifaddrs *ifa, *i;
@@ -670,6 +680,10 @@ static void set_mouse(Window *w, Event *e, int x, int y)
             widget_retarget(w, c->id, CFG.clock24, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
         case S_TZ: CFG.tz = c->val;
             widget_retarget(w, c->id, CFG.tz, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
+        case S_WMODE: wm_layout_set(c->val);
+            widget_retarget(w, c->id, CFG.window_mode, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
+        case S_WCOL: CFG.column_width = c->val; if (CFG.window_mode) wm_layout_update();
+            widget_retarget(w, c->id, CFG.column_width, &st->disp[c->id], &st->disp_init[c->id], &st->disp_slot[c->id]); break;
         }
         wm_config_save();
         wm_window_dirty(w);

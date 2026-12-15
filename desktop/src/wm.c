@@ -196,6 +196,8 @@ static void config_load(void)
         else if (!strcmp(k, "dock_size")) CFG.dock_size = CLAMP(v, 0, 2);
         else if (!strcmp(k, "clock24")) CFG.clock24 = v;
         else if (!strcmp(k, "tz")) CFG.tz = CLAMP(v, 0, TZ_COUNT - 1);
+        else if (!strcmp(k, "window_mode")) CFG.window_mode = CLAMP(v, 0, 1);
+        else if (!strcmp(k, "column_width")) CFG.column_width = CLAMP(v, 0, 2);
     }
     fclose(f);
 }
@@ -212,8 +214,9 @@ void wm_config_save(void)
     mkdir(d, 0755);
     FILE *f = fopen(p, "w");
     if (!f) return;
-    fprintf(f, "dark=%d\nwallpaper=%d\nmagnify=%d\ndock_size=%d\nclock24=%d\ntz=%d\n",
-            CFG.dark, CFG.wallpaper, CFG.magnify, CFG.dock_size, CFG.clock24, CFG.tz);
+    fprintf(f, "dark=%d\nwallpaper=%d\nmagnify=%d\ndock_size=%d\nclock24=%d\ntz=%d\nwindow_mode=%d\ncolumn_width=%d\n",
+            CFG.dark, CFG.wallpaper, CFG.magnify, CFG.dock_size, CFG.clock24, CFG.tz,
+            CFG.window_mode, CFG.column_width);
     fclose(f);
     setenv("TZ", TZ_VALUES[CFG.tz], 1);
     tzset();
@@ -286,11 +289,362 @@ static void apply_size(Window *w)
     w->dirty = 1;
 }
 
+/* ------------------------------------------------------------ lajur bergulir
+ * Mode tata letak ala niri: jendela biasa dalam kolom-kolom horizontal yang
+ * boleh melampaui tepi layar; layout_view digeser agar kolom fokus terlihat.
+ * bare/popup/minimized tidak ikut; maximized tetap di lajur selebar penuh. */
+typedef struct {
+    Window *win[MAXWIN];
+    int n;
+    Window *maxwin;        /* jendela maximized di kolom ini (atau NULL) */
+    int width_override;    /* lebar dari resize manual, 0 = pakai prasetel */
+} LayoutCol;
+
+#define LAYOUT_COL_MAX 64
+static LayoutCol layout_cols[LAYOUT_COL_MAX];
+static int layout_ncol, layout_view, layout_focus_col = -1;
+static int layout_pending;   /* jendela baru menunggu ditempatkan di render() berikutnya */
+static const int layout_col_pct[3] = { 100, 67, 50 };   /* prasetel lebar kolom (% area kerja) */
+
+static int layout_debug(void)
+{
+    static int d = -1;
+    if (d < 0) d = getenv("SDE_LAYDBG") != NULL;
+    return d;
+}
+
+static int layout_on(void) { return CFG.window_mode != 0; }
+
+static int layout_find_col(Window *w)
+{
+    for (int i = 0; i < layout_ncol; i++)
+        for (int j = 0; j < layout_cols[i].n; j++)
+            if (layout_cols[i].win[j] == w) return i;
+    return -1;
+}
+
+static void layout_sync_idx(void)
+{
+    for (int i = 0; i < layout_ncol; i++)
+        for (int j = 0; j < layout_cols[i].n; j++)
+            layout_cols[i].win[j]->col_idx = i;
+    layout_focus_col = CLAMP(layout_focus_col, -1, layout_ncol - 1);
+}
+
+static int layout_col_w(int i)
+{
+    Rect wa = wm_work_area();
+    LayoutCol *c = &layout_cols[i];
+    int full = wa.w - SC(8);
+    if (c->maxwin) return full;
+    if (c->width_override > 0) return c->width_override;
+    int p = layout_col_pct[CLAMP(CFG.column_width, 0, 2)];
+    return MAX(full * p / 100, SC(120));
+}
+
+static int layout_span(void)
+{
+    if (!layout_ncol) return 0;
+    int total = SC(8);
+    for (int i = 0; i < layout_ncol; i++) total += layout_col_w(i);
+    total += (layout_ncol - 1) * SC(8);
+    return total;
+}
+
+static void lay_place(Window *w, int x, int y, int fw, int fh)
+{
+    fw = MAX(fw, 1); fh = MAX(fh, SC(40));
+    if (x == w->x && y == w->y && fw == w->w && fh == w->h) return;
+    wm_damage(shadow_rect(w));
+    int resized = fw != w->w || fh != w->h;
+    w->x = x; w->y = y; w->w = fw; w->h = fh;
+    if (resized) apply_size(w);
+    else { w->dirty = 1; wm_damage(frame_rect(w)); }
+    wm_damage(shadow_rect(w));
+}
+
+static void lay_capture(Window *w)
+{
+    if (!w->lay_saved_ok) {
+        w->lay_saved = w->maximized ? w->saved : frame_rect(w);
+        w->lay_saved_ok = 1;
+    }
+}
+
+static void lay_restore(Window *w)
+{
+    if (!w->lay_saved_ok) return;
+    wm_damage(shadow_rect(w));
+    w->x = w->lay_saved.x; w->y = w->lay_saved.y;
+    w->w = w->lay_saved.w; w->h = w->lay_saved.h;
+    w->maximized = 0;
+    w->lay_saved_ok = 0;
+    apply_size(w);
+    wm_damage(shadow_rect(w));
+}
+
+static void layout_apply(void)
+{
+    if (!layout_on()) {
+        for (int i = 0; i < nwin; i++) lay_restore(wins[i]);
+        return;
+    }
+    Rect wa = wm_work_area();
+    int gap = SC(8), margin = SC(4);
+    int maxview = MAX(layout_span() - wa.w, 0);
+    layout_view = CLAMP(layout_view, 0, maxview);
+    int x = wa.x + margin - layout_view;
+    for (int i = 0; i < layout_ncol; i++) {
+        LayoutCol *c = &layout_cols[i];
+        int cw = layout_col_w(i);
+        if (c->maxwin && !c->maxwin->closing) {
+            lay_place(c->maxwin, wa.x + margin, wa.y + margin, wa.w - SC(8), wa.h - SC(4));
+            int y = wa.y + wa.h + gap;
+            for (int j = 0; j < c->n; j++) {
+                Window *w = c->win[j];
+                if (w == c->maxwin) continue;
+                int h = w->lay_saved_ok ? w->lay_saved.h : w->h;
+                lay_place(w, x, y, cw, h);
+                y += h + gap;
+            }
+        } else {
+            int avail = wa.h - SC(8);
+            int hh = c->n ? (avail - gap * (c->n - 1)) / c->n : avail;
+            hh = MAX(hh, SC(60));
+            int y = wa.y + margin;
+            for (int j = 0; j < c->n; j++) {
+                Window *w = c->win[j];
+                if (w->maximized && !w->closing) {
+                    lay_place(w, wa.x + margin, wa.y + margin, wa.w - SC(8), wa.h - SC(4));
+                    continue;
+                }
+                lay_place(w, x, y, cw, hh);
+                y += hh + gap;
+            }
+        }
+        x += cw + gap;
+    }
+    layout_sync_idx();
+    if (layout_debug()) {
+        for (int i = 0; i < nwin; i++) {
+            Window *w = wins[i];
+            if (w->col_idx >= 0)
+                fprintf(stderr, "LAYDBG win=%d col=%d x=%d y=%d w=%d h=%d view=%d\n",
+                        w->id, w->col_idx, w->x, w->y, w->w, w->h, layout_view);
+        }
+    }
+}
+
+static int layout_eligible(Window *w)
+{
+    return layout_on() && !w->bare && !w->popup && !w->closing && !w->minimized;
+}
+
+static void layout_insert_col(int at, Window *w)
+{
+    if (layout_ncol >= LAYOUT_COL_MAX) return;
+    at = CLAMP(at, 0, layout_ncol);
+    memmove(&layout_cols[at + 1], &layout_cols[at], (layout_ncol - at) * sizeof *layout_cols);
+    memset(&layout_cols[at], 0, sizeof layout_cols[at]);
+    layout_cols[at].win[0] = w;
+    layout_cols[at].n = 1;
+    layout_ncol++;
+    layout_sync_idx();
+}
+
+static int layout_remove_window(Window *w)
+{
+    int ci = layout_find_col(w);
+    if (ci < 0) return -1;
+    LayoutCol *c = &layout_cols[ci];
+    int j;
+    for (j = 0; j < c->n; j++) if (c->win[j] == w) break;
+    if (j < c->n) {
+        memmove(&c->win[j], &c->win[j + 1], (c->n - j - 1) * sizeof *c->win);
+        c->n--;
+    }
+    if (c->maxwin == w) c->maxwin = NULL;
+    if (!c->n) {
+        memmove(&layout_cols[ci], &layout_cols[ci + 1], (layout_ncol - ci - 1) * sizeof *layout_cols);
+        layout_ncol--;
+        if (layout_focus_col > ci) layout_focus_col--;
+    }
+    w->col_idx = -1;
+    layout_sync_idx();
+    return ci;
+}
+
+static void layout_ensure_visible(int ci)
+{
+    if (!layout_on() || ci < 0 || ci >= layout_ncol) return;
+    Rect wa = wm_work_area();
+    int margin = SC(4), gap = SC(8);
+    int x = wa.x + margin;
+    for (int i = 0; i < ci; i++) x += layout_col_w(i) + gap;
+    int cw = layout_col_w(ci);
+    int vx = x - layout_view;
+    if (vx < wa.x + margin) layout_view = x - (wa.x + margin);
+    else if (vx + cw > wa.x + wa.w - margin) layout_view = x + cw - (wa.x + wa.w - margin);
+    layout_apply();
+}
+
+static Window *layout_col_target(int ci)
+{
+    if (ci < 0 || ci >= layout_ncol || !layout_cols[ci].n) return NULL;
+    LayoutCol *c = &layout_cols[ci];
+    if (c->maxwin && !c->maxwin->closing && !c->maxwin->minimized) return c->maxwin;
+    for (int j = 0; j < c->n; j++)
+        if (!c->win[j]->closing && !c->win[j]->minimized) return c->win[j];
+    return NULL;
+}
+
+static void layout_focus_step(int dir)
+{
+    if (!layout_on() || !layout_ncol) return;
+    int cur = layout_focus_col;
+    Window *f = wm_focused();
+    int fc = f ? layout_find_col(f) : -1;
+    if (fc >= 0) cur = fc;
+    cur = CLAMP(cur, 0, layout_ncol - 1);
+    int ni = CLAMP(cur + dir, 0, layout_ncol - 1);
+    layout_focus_col = ni;
+    Window *w = layout_col_target(ni);
+    if (w) wm_focus(w);
+    else layout_ensure_visible(ni);
+}
+
+static void layout_focus_window_step(int dir)
+{
+    if (!layout_on()) return;
+    Window *f = wm_focused();
+    int ci = f ? layout_find_col(f) : -1;
+    if (ci < 0) return;
+    LayoutCol *c = &layout_cols[ci];
+    if (c->maxwin) { if (f != c->maxwin) wm_focus(c->maxwin); return; }
+    int idx = -1;
+    for (int j = 0; j < c->n; j++) if (c->win[j] == f) idx = j;
+    if (idx < 0) return;
+    int ni = CLAMP(idx + dir, 0, c->n - 1);
+    if (ni != idx && c->win[ni]) wm_focus(c->win[ni]);
+}
+
+static void layout_move_focused(int dir)
+{
+    if (!layout_on()) return;
+    Window *f = wm_focused();
+    int ci = f ? layout_find_col(f) : -1;
+    if (ci < 0) return;
+    int ti = ci + dir, before = layout_ncol;
+    layout_remove_window(f);
+    if (layout_ncol < before && dir > 0) ti--;
+    lay_capture(f);
+    if (ti >= 0 && ti < layout_ncol) {
+        LayoutCol *c = &layout_cols[ti];
+        if (c->n < MAXWIN) c->win[c->n++] = f;
+        else layout_insert_col(ti + 1, f);
+    } else {
+        layout_insert_col(CLAMP(ti, 0, layout_ncol), f);
+    }
+    layout_focus_col = layout_find_col(f);
+    layout_sync_idx();
+    layout_ensure_visible(layout_focus_col);
+}
+
+static void layout_cycle_width(void)
+{
+    CFG.column_width = (CFG.column_width + 1) % 3;
+    if (layout_on()) layout_apply();
+}
+
+static void layout_center_focused(void)
+{
+    if (!layout_on() || !layout_ncol) return;
+    int ci = layout_focus_col;
+    Window *f = wm_focused();
+    int fc = f ? layout_find_col(f) : -1;
+    if (fc >= 0) ci = fc;
+    if (ci < 0 || ci >= layout_ncol) return;
+    Rect wa = wm_work_area();
+    int x = wa.x + SC(4);
+    for (int i = 0; i < ci; i++) x += layout_col_w(i) + SC(8);
+    layout_view = (x - wa.x) - (wa.w - layout_col_w(ci)) / 2;
+    layout_apply();
+}
+
+static void layout_enter(void)
+{
+    memset(layout_cols, 0, sizeof layout_cols);
+    layout_ncol = 0;
+    layout_view = 0;
+    layout_focus_col = -1;
+    for (int i = 0; i < nwin && layout_ncol < LAYOUT_COL_MAX; i++) {
+        Window *w = wins[i];
+        w->col_idx = -1;
+        if (!layout_eligible(w)) continue;
+        lay_capture(w);
+        LayoutCol *c = &layout_cols[layout_ncol++];
+        memset(c, 0, sizeof *c);
+        c->win[0] = w;
+        c->n = 1;
+        if (w->maximized) c->maxwin = w;
+        if (w == wm_focused()) layout_focus_col = layout_ncol - 1;
+    }
+    if (layout_focus_col < 0 && layout_ncol) layout_focus_col = 0;
+    layout_sync_idx();
+    layout_apply();
+}
+
+static void layout_exit(void)
+{
+    for (int i = 0; i < nwin; i++) {
+        lay_restore(wins[i]);
+        wins[i]->col_idx = -1;
+    }
+    memset(layout_cols, 0, sizeof layout_cols);
+    layout_ncol = 0;
+    layout_view = 0;
+    layout_focus_col = -1;
+    wm_damage_all();
+}
+
+static void layout_add_window(Window *w)
+{
+    lay_capture(w);
+    int at = layout_ncol;
+    if (layout_focus_col >= 0 && layout_focus_col < layout_ncol) at = layout_focus_col + 1;
+    layout_insert_col(at, w);
+    if (layout_find_col(w) < 0) return;   /* lajur penuh: jendela tetap bebas */
+    layout_focus_col = at;
+    layout_pending = 1;   /* penempatan ditunda ke render(): pemanggil wm_open
+                             baru menetapkan w->data setelah wm_open kembali */
+}
+
+void wm_layout_set(int on)
+{
+    on = !!on;
+    if (CFG.window_mode == on) { if (on) layout_apply(); return; }
+    CFG.window_mode = on ? 1 : 0;
+    if (on) layout_enter();
+    else layout_exit();
+}
+
+void wm_layout_toggle(void)
+{
+    wm_layout_set(!CFG.window_mode);
+    wm_config_save();
+}
+
+void wm_layout_update(void)
+{
+    if (layout_on()) layout_apply();
+}
+
 Window *wm_open(const AppClass *app, int cw, int ch)
 {
     if (nwin >= MAXWIN) return NULL;
     Window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
+    w->col_idx = -1;
     Rect wa = wm_work_area();
     w->id = next_id++;
     w->app = app;
@@ -309,6 +663,7 @@ Window *wm_open(const AppClass *app, int cw, int ch)
     menus_built = 0;
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
+    if (layout_eligible(w)) layout_add_window(w);
     return w;
 }
 
@@ -317,6 +672,7 @@ Window *wm_open_bare(const AppClass *app, int x, int y, int fw, int fh, int popu
     if (nwin >= MAXWIN) return NULL;
     Window *w = calloc(1, sizeof *w);
     if (!w) return NULL;
+    w->col_idx = -1;
     w->id = next_id++;
     w->app = app;
     w->bare = 1;
@@ -380,6 +736,10 @@ void wm_focus(Window *w)
     wm_damage(shadow_rect(w));
     wm_damage((Rect){ 0, 0, SCR_W, MB_H });
     wm_damage((Rect){ 0, SCR_H - dock_panel_h() * 2, SCR_W, dock_panel_h() * 2 });
+    if (layout_on()) {
+        int ci = layout_find_col(w);
+        if (ci >= 0) { layout_focus_col = ci; layout_ensure_visible(ci); }
+    }
 }
 
 void wm_minimize(Window *w);
@@ -401,6 +761,7 @@ static struct { int mode; Window *w; int ox, oy, edges; Rect start; int sx, sy; 
 
 static void reap(void)
 {
+    int changed = 0;
     for (int i = 0; i < nwin; i++) {
         Window *w = wins[i];
         if (!w->closing) continue;
@@ -408,12 +769,14 @@ static void reap(void)
         for (int k = 0; k < nwin; k++) if (wins[k]->owner == w) wins[k]->owner = NULL;
         if (w->app->destroy) w->app->destroy(w);
         surf_free(&w->surf);
+        if (layout_remove_window(w) >= 0) changed = 1;
         memmove(&wins[i], &wins[i + 1], (nwin - i - 1) * sizeof *wins);
         nwin--;
         i--;
         if (DR.w == w) { DR.w = NULL; DR.mode = DR_NONE; }
         free(w);
     }
+    if (changed) layout_apply();
 }
 
 void wm_minimize(Window *w)
@@ -430,6 +793,8 @@ void wm_minimize(Window *w)
 #define minimize wm_minimize
 static void zoom(Window *w)
 {
+    int ci = CFG.window_mode ? layout_find_col(w) : -1;
+    if (ci >= 0) layout_cols[ci].maxwin = w->maximized ? NULL : w;
     wm_damage(shadow_rect(w));
     if (w->maximized) {
         w->x = w->saved.x; w->y = w->saved.y; w->w = w->saved.w; w->h = w->saved.h;
@@ -442,6 +807,7 @@ static void zoom(Window *w)
     }
     apply_size(w);
     wm_damage(shadow_rect(w));
+    if (ci >= 0) layout_apply();
 }
 
 void wm_maximize(Window *w, int on) { if (!!on != !!w->maximized) zoom(w); }
@@ -2533,6 +2899,7 @@ static int frame_pending(void)
 
 static void render(void)
 {
+    if (layout_pending) { layout_pending = 0; if (layout_on()) layout_apply(); }
     /* isi jendela yang kotor digambar ulang oleh aplikasinya */
     for (int i = 0; i < nwin; i++) {
         Window *w = wins[i];
@@ -2851,7 +3218,7 @@ static void handle_down(Event *e)
             }
         }
         if (e->clicks == 2) { zoom(w); return; }
-        DR = (typeof(DR)){ DR_MOVE, w, lx, ly };
+        DR = (typeof(DR)){ DR_MOVE, w, lx, ly, 0, frame_rect(w), e->x, e->y };
         return;
     }
     DR = (typeof(DR)){ DR_CONTENT, w };
@@ -2862,6 +3229,20 @@ static void handle_up(Event *e)
 {
     if (DR.mode == DR_CONTENT && DR.w && !DR.w->closing && DR.w->app->mouse)
         DR.w->app->mouse(DR.w, e, e->x - DR.w->x, e->y - DR.w->y - WTB(DR.w));
+    if (DR.w && !DR.w->closing && layout_on()) {
+        int ci = layout_find_col(DR.w);
+        if (ci >= 0 && DR.mode == DR_MOVE) {
+            Rect s = DR.start;
+            if (abs(DR.w->x - s.x) > SC(3) || abs(DR.w->y - s.y) > SC(3)) {
+                layout_remove_window(DR.w);   /* seret keluar lajur: bebas di posisi sekarang */
+                DR.w->lay_saved_ok = 0;
+                layout_apply();
+            }
+        } else if (ci >= 0 && DR.mode == DR_RESIZE) {
+            if (DR.w->w != DR.start.w) layout_cols[ci].width_override = DR.w->w;
+            layout_apply();
+        }
+    }
     DR.mode = DR_NONE;
     DR.w = NULL;
 }
@@ -2935,6 +3316,13 @@ static void handle_key(Event *e)
         case KEY_Q: do_action(ACT_QUIT_APP); return;
         case KEY_M: if (f) minimize(f); return;
         case KEY_UP: if (f) zoom(f); return;
+        case KEY_LEFT: case KEY_H: if (m & MOD_CTRL) layout_move_focused(-1); else layout_focus_step(-1); return;
+        case KEY_RIGHT: case KEY_L: if (m & MOD_CTRL) layout_move_focused(1); else layout_focus_step(1); return;
+        case KEY_K: layout_focus_window_step(-1); return;
+        case KEY_J: layout_focus_window_step(1); return;
+        case KEY_R: layout_cycle_width(); wm_config_save(); return;
+        case KEY_C: layout_center_focused(); return;
+        case KEY_F8: wm_layout_toggle(); return;
         }
     }
     if (rk) { if (!e->repeat) rk->app->raw_key(rk, e); return; }   /* klien mengulang tombol sendiri */
@@ -2946,6 +3334,10 @@ static void handle_scroll(Event *e)
 {
     if (SP.open || menu_open >= 0) return;
     if (LP.open) { lp_scroll(e); return; }
+    if (CFG.window_mode && (e->mods & MOD_SUPER)) {
+        int d = e->dx ? e->dx : -e->dy;   /* dy<0 = maju (konvensi aplikasi Senja) */
+        if (d) { layout_focus_step(d > 0 ? 1 : -1); return; }
+    }
     if (e->y < MB_H && rect_has(status_vol, e->x, e->y)) { volume_change(e->dy > 0 ? 4 : -4, 0); return; }
     Window *w = win_at(e->x, e->y, 0);
     if (w && e->y >= w->y + WTB(w) && w->app->mouse) w->app->mouse(w, e, e->x - w->x, e->y - w->y - WTB(w));
@@ -3175,6 +3567,21 @@ int main(int argc, char **argv)
         if (strchr(demo, 'M')) { menus_built = 0; build_menus(); menus_built = 1; menu_open = 2; menu_hover = 1; }
         if (strchr(demo, 'd')) { dock_in = 1; cur_x = SCR_W / 2 + SC(30); cur_y = SCR_H - SC(30); dock_layout(); dock_hover = dock_hit(cur_x, cur_y); }
         if (strchr(demo, 'D')) { CFG.dark = 1; wm_apply_theme(); }
+        if (strchr(demo, 'l')) {
+            files_open("/root/Projects");
+            editor_open("/root/Projects/hello.c");
+            monitor_open();
+            settings_open();
+            wm_layout_set(1);
+            if (layout_ncol > 0) {
+                layout_focus_col = layout_ncol - 1;
+                if (layout_cols[layout_focus_col].n) wm_focus(layout_cols[layout_focus_col].win[0]);
+            }
+            layout_apply();
+            for (int i = 0; i < nwin; i++)
+                fprintf(stderr, "LAYDBG win=%d col=%d x=%d y=%d w=%d h=%d view=%d\n",
+                        wins[i]->id, wins[i]->col_idx, wins[i]->x, wins[i]->y, wins[i]->w, wins[i]->h, layout_view);
+        }
         if (getenv("SDE_WALL")) wm_set_wallpaper(atoi(getenv("SDE_WALL")));
         render();
         render();
