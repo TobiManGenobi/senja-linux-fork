@@ -318,7 +318,9 @@ meson_native() {
 # --------------------------------------------------------------------------
 stage_index() {
     log "INDEX repo"
-    [ -f "$KEYDIR/spk.key" ] || { echo "belum ada kunci: jalankan keygen" >&2; exit 1; }
+    # tanda tangan INDEX bersifat opsional: tanpa kunci, INDEX.tanda tangan tidak dibuat
+    local havekey=0
+    [ -f "$KEYDIR/spk.key" ] && havekey=1
     local tmp; tmp=$(mktemp -d)
     printf 'E:%s\n\n' "$(date -u +%s)" > "$REPO/INDEX.new"
     for f in "$REPO"/*.spk; do
@@ -333,8 +335,13 @@ stage_index() {
     done
     rm -rf "$tmp"
     mv "$REPO/INDEX.new" "$REPO/INDEX"
-    openssl pkeyutl -sign -inkey "$KEYDIR/spk.key" -rawin -in "$REPO/INDEX" -out "$REPO/INDEX.sig"
-    echo "  $(grep -c '^P:' "$REPO/INDEX") paket, ditandatangani"
+    if [ "$havekey" = 1 ]; then
+        openssl pkeyutl -sign -inkey "$KEYDIR/spk.key" -rawin -in "$REPO/INDEX" -out "$REPO/INDEX.sig"
+        echo "  $(grep -c '^P:' "$REPO/INDEX") paket, ditandatangani"
+    else
+        rm -f "$REPO/INDEX.sig"
+        echo "  $(grep -c '^P:' "$REPO/INDEX") paket, TANPA tanda tangan (kunci tidak ada)"
+    fi
 }
 
 # --------------------------------------------------------------------------

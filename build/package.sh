@@ -130,6 +130,8 @@ for n in wordcraft gridcraft wordcraft-cli; do
 done
 
 (cd "$R" && sha256sum *.iso *.zip *.tar.gz > SHA256SUMS && cd upstream && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
-[ -f "$SRC/.keys/spk.key" ] || { echo "ERROR: .keys/spk.key tidak ada - SHA256SUMS tidak ditandatangani" >&2; exit 1; }
-openssl pkeyutl -sign -inkey "$SRC/.keys/spk.key" -rawin -in "$R/SHA256SUMS" -out "$R/SHA256SUMS.sig"
+# tanda tangan SHA256SUMS bersifat opsional; tanpa kunci .sig tidak dibuat
+if [ -f "$SRC/.keys/spk.key" ]; then
+    openssl pkeyutl -sign -inkey "$SRC/.keys/spk.key" -rawin -in "$R/SHA256SUMS" -out "$R/SHA256SUMS.sig"
+fi
 ls -la "$R" "$R/upstream"

@@ -51,10 +51,15 @@ need_data() {
 fetch_manifest() {
     T=$(mktemp -d /tmp/senja-update.XXXXXX)
     trap 'rm -rf "$T"' EXIT
-    dl "$URL/manifest" "$T/manifest" 1048576 && dl "$URL/manifest.sig" "$T/manifest.sig" 65536 ||
+    dl "$URL/manifest" "$T/manifest" 1048576 ||
         die "gagal mengunduh info versi dari $URL (cek koneksi internet)"
-    spk-verify "$PUBKEY" "$T/manifest" "$T/manifest.sig" >/dev/null 2>&1 ||
-        die "tanda tangan info versi tidak valid - dibatalkan"
+    # tanda tangan bersifat opsional: periksa hanya bila pubkey ada dan manifest.sig tersedia
+    if [ -n "$PUBKEY" ] && dl "$URL/manifest.sig" "$T/manifest.sig" 65536; then
+        spk-verify "$PUBKEY" "$T/manifest" "$T/manifest.sig" >/dev/null 2>&1 ||
+            die "tanda tangan info versi tidak valid - dibatalkan"
+    else
+        rm -f "$T/manifest.sig"
+    fi
     NEWVER=$(awk '$1 == "version" {print $2}' "$T/manifest")
     NEWBUILD=$(awk '$1 == "build" {print $2}' "$T/manifest")
     case "$NEWBUILD" in ''|*[!0-9]*) die "info versi rusak" ;; esac

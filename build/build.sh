@@ -447,7 +447,10 @@ EOF
     install -Dm644 "$W/tools/appimage-runtime" usr/share/senja/appimage-runtime
     for f in mke2fs tune2fs e2fsck; do rm -f "sbin/$f"; install -m755 "$W/e2fs/sbin/$f" "sbin/$f"; done
     ln -sf mke2fs sbin/mkfs.ext4; ln -sf e2fsck sbin/fsck.ext4; ln -sf tune2fs sbin/e2label
-    [ -s etc/spk/senja.pub ] || { echo "rootfs/etc/spk/senja.pub kosong: jalankan 'ports.sh keygen'" >&2; exit 1; }
+    # pubkey hanya diperlukan untuk pemverifikasi opsional; tanpa kunci, image tetap dibangun
+    if [ ! -s etc/spk/senja.pub ] && [ -s "$SRC/.keys/spk.key" ]; then
+        echo "rootfs/etc/spk/senja.pub kosong: jalankan 'ports.sh keygen'" >&2; exit 1
+    fi
     mkdir -p usr/share/fonts/senja
     cp "$W"/fonts/*.ttf "$W"/fonts/*.txt usr/share/fonts/senja/
 

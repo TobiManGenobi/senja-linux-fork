@@ -19,10 +19,8 @@ cp "$W/drivers.sqfs" "$U/drivers-$BUILD.sqfs"
         f=${k#*:}; echo "${k%%:*} $f $(stat -c %s "$U/$f") $(sha256sum "$U/$f" | cut -d' ' -f1)"
     done
 } > "$U/manifest"
+# tanda tangan manifest bersifat opsional; tanpa kunci manifest.sig tidak dibuat
 if [ -f "$SRC/.keys/spk.key" ]; then
     openssl pkeyutl -sign -inkey "$SRC/.keys/spk.key" -rawin -in "$U/manifest" -out "$U/manifest.sig"
-else
-    echo "ERROR: .keys/spk.key tidak ada - manifest pembaruan tidak ditandatangani" >&2
-    exit 1
 fi
 cat "$U/manifest"

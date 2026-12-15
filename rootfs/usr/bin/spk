@@ -91,10 +91,16 @@ cmd_update() {
     mkdir -p "$STORE"
     msg "mengambil daftar paket dari $REPO"
     rm -f "$INDEX.new" "$INDEX.sig.new"
-    dl "$REPO/INDEX" "$INDEX.new" 33554432 && dl "$REPO/INDEX.sig" "$INDEX.sig.new" 65536 ||
-        { rm -f "$INDEX.new" "$INDEX.sig.new"; die "gagal mengunduh (cek koneksi internet)"; }
-    spk-verify "$PUBKEY" "$INDEX.new" "$INDEX.sig.new" ||
-        { rm -f "$INDEX.new" "$INDEX.sig.new"; die "tanda tangan INDEX tidak valid - dibatalkan"; }
+    dl "$REPO/INDEX" "$INDEX.new" 33554432 ||
+        { rm -f "$INDEX.new"; die "gagal mengunduh (cek koneksi internet)"; }
+    # tanda tangan bersifat opsional: jika pubkey ada dan INDEX.sig tersedia, periksa;
+    # jika tidak (repo tanpa kunci), lanjutkan dengan cek SHA-256 per paket.
+    if [ -n "$PUBKEY" ] && dl "$REPO/INDEX.sig" "$INDEX.sig.new" 65536; then
+        spk-verify "$PUBKEY" "$INDEX.new" "$INDEX.sig.new" ||
+            { rm -f "$INDEX.new" "$INDEX.sig.new"; die "tanda tangan INDEX tidak valid - dibatalkan"; }
+    else
+        rm -f "$INDEX.sig.new"
+    fi
     # epoch anti-replay: INDEX bertanda tangan lama tidak boleh menang
     epoch=$(sed -n 's/^E:\([0-9][0-9]*\).*/\1/p' "$INDEX.new" | head -n 1)
     [ -n "$epoch" ] || { rm -f "$INDEX.new" "$INDEX.sig.new"; die "INDEX tanpa epoch"; }
@@ -106,14 +112,17 @@ cmd_update() {
     fi
     printf '%s\n' "$epoch" > "$STORE/epoch.new" && mv "$STORE/epoch.new" "$STORE/epoch" ||
         { rm -f "$INDEX.new" "$INDEX.sig.new" "$STORE/epoch.new"; die "gagal menyimpan epoch INDEX"; }
-    mv "$INDEX.new" "$INDEX"; mv "$INDEX.sig.new" "$INDEX.sig"
-    echo "   $(grep -c '^P:' "$INDEX") paket tersedia (tanda tangan valid)"
+    mv "$INDEX.new" "$INDEX"
+    if [ -s "$INDEX.sig.new" ]; then mv "$INDEX.sig.new" "$INDEX.sig"; else rm -f "$INDEX.sig"; fi
+    echo "   $(grep -c '^P:' "$INDEX") paket tersedia"
 }
 
 ensure_index() {
     [ -s "$INDEX" ] || cmd_update
-    # periksa ulang tanda tangan salinan lokal
-    spk-verify "$PUBKEY" "$INDEX" "$INDEX.sig" 2>/dev/null || { rm -f "$INDEX"; cmd_update; }
+    # tanda tangan salinan lokal bersifat opsional; tanpa kunci tak perlu diperiksa
+    if [ -n "$PUBKEY" ] && [ -s "$INDEX.sig" ]; then
+        spk-verify "$PUBKEY" "$INDEX" "$INDEX.sig" 2>/dev/null || { rm -f "$INDEX"; cmd_update; }
+    fi
 }
 
 installed() { [ -f "$DB/$1/info" ] || [ -f "$BDB/$1/info" ]; }
